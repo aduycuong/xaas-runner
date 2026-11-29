@@ -35,7 +35,18 @@
     { "binding": "NODE_IMAGE_TRANSFORM_V1_1_0", "service": "node-image-transform-v1-1-0" },
     { "binding": "NODE_IMAGE_GEMINI_V1_1_1", "service": "node-image-gemini-v1-1-1" },
     { "binding": "NODE_AI_LLM_V2_3_1", "service": "node-ai-llm-v2-3-1" },
-    { "binding": "NODE_FILES_UPLOAD_LINK_V1_0_0", "service": "node-files-upload-link-v1-0-0" }
+    { "binding": "NODE_FILES_UPLOAD_LINK_V1_0_0", "service": "node-files-upload-link-v1-0-0" },
+    { "binding": "NODE_EXA_SEARCH_V1_0_0", "service": "node-exa-search-v1-0-0" },
+    { "binding": "NODE_EXA_GET_CONTENTS_V1_0_0", "service": "node-exa-get-contents-v1-0-0" },
+    { "binding": "NODE_EXA_ANSWER_V1_0_0", "service": "node-exa-answer-v1-0-0" },
+    { "binding": "NODE_EXA_RESEARCH_V1_0_0", "service": "node-exa-research-v1-0-0" },
+    { "binding": "NODE_TAVILY_SEARCH_V1_0_0", "service": "node-tavily-search-v1-0-0" },
+    { "binding": "NODE_TAVILY_EXTRACT_V1_0_0", "service": "node-tavily-extract-v1-0-0" },
+    { "binding": "NODE_TAVILY_ANSWER_V1_0_0", "service": "node-tavily-answer-v1-0-0" },
+    { "binding": "NODE_TAVILY_RESEARCH_V1_0_0", "service": "node-tavily-research-v1-0-0" },
+    { "binding": "NODE_FIRECRAWL_SEARCH_V1_0_0", "service": "node-firecrawl-search-v1-0-0" },
+    { "binding": "NODE_FIRECRAWL_SCRAPE_V1_0_0", "service": "node-firecrawl-scrape-v1-0-0" },
+    { "binding": "NODE_FIRECRAWL_AGENT_V1_0_0", "service": "node-firecrawl-agent-v1-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
