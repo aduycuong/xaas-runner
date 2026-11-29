@@ -100,7 +100,7 @@ test("expressions: paths, arrays, whole vs part", async () => {
   assert.equal(await resolveValue("{{ input.name }}", scope), "An");
   assert.equal(await resolveValue("{{ trigger.body.who }}", scope), "hook");
   assert.equal(await resolveValue("{{ trigger.headers.`x-event` }}", scope), "push");
-  assert.equal(await resolveValue("{{ trigger.name }}", scope, false), undefined); // the raw call is not the input
+  assert.equal(await resolveValue("{{ trigger.name }}", scope, "lenient"), undefined); // the raw call is not the input
   assert.equal(await resolveValue("{{ nodes.a.output.items[1].price }}", scope), 20);
   assert.deepEqual(await resolveValue("{{ input.tags }}", scope), ["x", "y"]);
   assert.equal(await resolveValue("{{ run.no }}", scope), 7);
@@ -138,12 +138,22 @@ test("expressions: syntax and evaluation errors, and what an expression reads", 
   ]);
 });
 
-test("expressions: a missing value is an error in inputs and empty in conditions", async () => {
+test("expressions: a missing value is an error in required inputs, undefined in optional ones and in conditions", async () => {
   await assert.rejects(resolveValue("{{ input.nope }}", scope), ExpressionError);
   await assert.rejects(resolveValue("{{ nodes.zzz.output.x }}", scope), ExpressionError);
   await assert.rejects(resolveValue("{{ secrets.K }}", scope), /is not an expression/);
-  assert.equal(await resolveValue("{{ input.nope }}", scope, false), undefined);
+  assert.equal(await resolveValue("{{ input.nope }}", scope, "lenient"), undefined);
+  assert.equal(await resolveValue('{{ $number("abc") }}', scope, "lenient"), undefined);
+  // Optional: a path that finds nothing is undefined, anywhere; a failed evaluation is still an error.
+  assert.equal(await resolveValue("{{ input.nope }}", scope, "optional"), undefined);
+  assert.equal(await resolveValue("{{ nodes.skipped.output.x }}", scope, "optional"), undefined);
+  assert.equal(await resolveValue("Re: {{ input.nope }}", scope, "optional"), "Re: ");
+  assert.deepEqual(await resolveValue({ a: "{{ input.nope }}", b: ["{{ input.nope }}", 1] }, scope, "optional"), { a: undefined, b: [undefined, 1] });
+  await assert.rejects(resolveValue('{{ $number("abc") }}', scope, "optional"), /failed/);
+  await assert.rejects(resolveValue("{{ secrets.K }}", scope, "optional"), /is not an expression/);
   await assert.rejects(resolveInputs({ x: { mode: "expr", value: "{{ input.nope }}" } }, scope), /Input "x"/);
+  await assert.rejects(resolveInputs({ x: { mode: "expr", value: "Re: {{ input.nope }}" } }, scope, ["x"]), /Input "x"/);
+  assert.deepEqual(await resolveInputs({ x: { mode: "expr", value: "{{ input.nope }}" }, y: { mode: "expr", value: "{{ input.name }}" } }, scope, ["y"]), { x: undefined, y: "An" });
   assert.deepEqual(await resolveInputs({ x: { mode: "fixed", value: "{{ not an expression }}" } }, scope), { x: "{{ not an expression }}" });
   assert.deepEqual(collectExpressions({ a: "{{ input.a }} {{ run.id }}", b: [1, "{{ nodes.x.output.y }}"] }), [" input.a ", " run.id ", " nodes.x.output.y "]);
 });

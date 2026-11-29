@@ -249,7 +249,25 @@ type RunRow = {
   definition: unknown;
 };
 type NodeRunRow = { node_id: string; status: string; output: unknown; error: StoredError | null };
-type VersionRow = { id: string; key: string; version: string; script_name: string; transport: string; timeout_ms: number; retry_max_attempts: number; cache: boolean };
+type VersionRow = {
+  id: string;
+  key: string;
+  version: string;
+  script_name: string;
+  transport: string;
+  timeout_ms: number;
+  retry_max_attempts: number;
+  cache: boolean;
+  /** Input schema of the version: its `required` inputs fail on a missing value, the others get `undefined`. */
+  input_schema: { required?: unknown } | null;
+};
+
+/** Names of the inputs a node version requires; without a version every input counts as required. */
+function requiredInputs(version: VersionRow | null): string[] | undefined {
+  if (!version) return undefined;
+  const required = version.input_schema?.required;
+  return Array.isArray(required) ? required.filter((name): name is string => typeof name === "string") : [];
+}
 
 async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
   const [runs, nodeRuns] = await sql.transaction([
@@ -374,7 +392,7 @@ export async function runBuiltIns(sql: Sql, runId: string, wire: WireState, pend
 
 async function loadVersion(sql: Sql, node: ActionNode): Promise<VersionRow | null> {
   const [row] = await sql`
-    select nv.id, n.key, nv.version, nv.script_name, nv.transport, nv.timeout_ms, nv.retry_max_attempts, nv.cache
+    select nv.id, n.key, nv.version, nv.script_name, nv.transport, nv.timeout_ms, nv.retry_max_attempts, nv.cache, nv.input_schema
     from node_versions nv join nodes n on n.id = nv.node_id
     where n.key = ${node.data.nodeKey} and nv.version = ${node.data.version}`;
   return (row as unknown as VersionRow) ?? null;
@@ -628,9 +646,10 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
     // A test of the whole draft does not call a pinned node: the pinned output stands in for it.
     const pinned = run.pins[nodeId]?.output ?? null;
     const { scope: exprScope } = buildScope(run, runId, nodeRuns);
+    const required = requiredInputs(await loadVersion(sql, node));
     let input: Record<string, unknown> | null = null;
     try {
-      input = await resolveInputs(node.data.inputs, exprScope);
+      input = await resolveInputs(node.data.inputs, exprScope, required);
     } catch {
       input = null;
     }
@@ -652,7 +671,7 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
   }
   const { scope: exprScope } = buildScope(run, runId, nodeRuns);
   try {
-    return { kind: "call", version, input: await resolveInputs(node.data.inputs, exprScope) };
+    return { kind: "call", version, input: await resolveInputs(node.data.inputs, exprScope, requiredInputs(version)) };
   } catch (error) {
     if (!(error instanceof ExpressionError)) throw error;
     const failure = { code: "EXPRESSION_ERROR", message: `Node "${nodeId}": ${error.message}` };
