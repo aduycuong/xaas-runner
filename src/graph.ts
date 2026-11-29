@@ -308,7 +308,15 @@ export function parseExpression(source: string): ExpressionRef[] {
   return compile(source).refs;
 }
 
-async function evaluateToken(source: string, scope: Scope, strict: boolean): Promise<unknown> {
+/**
+ * How `resolveValue` treats a value that is not there. `strict` (required action inputs): a missing value or a
+ * failed evaluation is an error. `optional` (optional action inputs): a path that finds nothing gives `undefined`,
+ * a failed evaluation is still an error. `lenient` (conditions, webhook mappings): `undefined` for both.
+ * An expression that cannot be read is an error in every mode.
+ */
+export type ResolveMode = "strict" | "optional" | "lenient";
+
+async function evaluateToken(source: string, scope: Scope, mode: ResolveMode): Promise<unknown> {
   const { expression } = compile(source);
   let steps = 0;
   let depth = 0;
@@ -325,43 +333,42 @@ async function evaluateToken(source: string, scope: Scope, strict: boolean): Pro
   try {
     value = await expression.evaluate(scope);
   } catch (error) {
-    if (!strict) return undefined;
+    if (mode === "lenient") return undefined;
     throw new ExpressionError(`"{{ ${source.trim()} }}" failed: ${describe(error)}.`);
   }
   // JSONata sequences carry hidden flags and a function is not data: a JSON round trip gives plain values.
   const json = value === undefined ? undefined : JSON.stringify(value);
   if (json !== undefined) return JSON.parse(json);
-  if (strict) throw new ExpressionError(`"{{ ${source.trim()} }}" has no value.`);
+  if (mode === "strict") throw new ExpressionError(`"{{ ${source.trim()} }}" has no value.`);
   return undefined;
 }
 
 /**
  * Replaces expressions in a JSON value. A string that is one expression keeps the type of its
- * value; inside a longer string values become text. `strict` makes a missing value or a failed
- * evaluation an error (action inputs); lenient gives `undefined` (conditions). An expression that
- * cannot be read is an error either way.
+ * value; inside a longer string values become text (`undefined` becomes ""). `mode` says what a
+ * missing value or a failed evaluation does (see `ResolveMode`).
  */
-export async function resolveValue(value: unknown, scope: Scope, strict = true): Promise<unknown> {
+export async function resolveValue(value: unknown, scope: Scope, mode: ResolveMode = "strict"): Promise<unknown> {
   if (typeof value === "string") {
     const parts = templateParts(value);
     const expressions = parts.filter((part) => part.kind === "expr");
     if (expressions.length === 0) return value;
     if (expressions.length === 1 && parts.every((part) => part.kind === "expr" || part.text.trim() === "")) {
-      return evaluateToken(expressions[0].source, scope, strict);
+      return evaluateToken(expressions[0].source, scope, mode);
     }
     let out = "";
     for (const part of parts) {
       if (part.kind === "text") out += part.text;
       else {
-        const found = await evaluateToken(part.source, scope, strict);
+        const found = await evaluateToken(part.source, scope, mode);
         out += found === undefined ? "" : typeof found === "string" ? found : JSON.stringify(found);
       }
     }
     return out;
   }
-  if (Array.isArray(value)) return Promise.all(value.map((item) => resolveValue(item, scope, strict)));
+  if (Array.isArray(value)) return Promise.all(value.map((item) => resolveValue(item, scope, mode)));
   if (value !== null && typeof value === "object") {
-    const entries = await Promise.all(Object.entries(value).map(async ([key, item]) => [key, await resolveValue(item, scope, strict)] as const));
+    const entries = await Promise.all(Object.entries(value).map(async ([key, item]) => [key, await resolveValue(item, scope, mode)] as const));
     return Object.fromEntries(entries);
   }
   return value;
@@ -375,12 +382,17 @@ export function collectExpressions(value: unknown): string[] {
   return [];
 }
 
-/** Resolves the `inputs` of an action: `fixed` values are used as written, `expr` values are expressions. */
-export async function resolveInputs(inputs: ActionNode["data"]["inputs"], scope: Scope): Promise<Record<string, unknown>> {
+/**
+ * Resolves the `inputs` of an action: `fixed` values are used as written, `expr` values are expressions.
+ * An input the node requires (`required`, from its input schema) fails on a missing value; an optional one
+ * gets `undefined` where a path finds nothing. Without `required` every input is treated as required.
+ */
+export async function resolveInputs(inputs: ActionNode["data"]["inputs"], scope: Scope, required?: readonly string[]): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   for (const [name, input] of Object.entries(inputs)) {
+    const mode: ResolveMode = !required || required.includes(name) ? "strict" : "optional";
     try {
-      out[name] = input.mode === "expr" ? await resolveValue(input.value, scope, true) : input.value;
+      out[name] = input.mode === "expr" ? await resolveValue(input.value, scope, mode) : input.value;
     } catch (error) {
       if (error instanceof ExpressionError) throw new ExpressionError(`Input "${name}": ${error.message}`);
       throw error;
@@ -430,7 +442,7 @@ export function compare(op: Operator, left: unknown, right: unknown): boolean {
 /** A missing value, or one whose expression fails, counts as empty here: `is_empty` is true and comparisons are false. */
 async function resolveLenient(value: unknown, scope: Scope): Promise<unknown> {
   try {
-    return await resolveValue(value, scope, false);
+    return await resolveValue(value, scope, "lenient");
   } catch (error) {
     if (error instanceof ExpressionError) return undefined;
     throw error;
