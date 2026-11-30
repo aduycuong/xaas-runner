@@ -30,6 +30,8 @@ import {
   type NodeStatus,
   type RunState,
   type Scope,
+  variableNames,
+  variableValue,
   type StoredError,
 } from "./graph";
 import { CACHE_KEY_TIMEOUT_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
@@ -264,6 +266,8 @@ type RunRow = {
   workflow_slug: string;
   workflow_version: number;
   definition: unknown;
+  /** The workspace variables the graph's expressions read (`{{ vars.NAME }}`), in the run's environment (`readVariables`). */
+  vars: Record<string, unknown>;
 };
 type NodeRunRow = { node_id: string; iteration: number | null; status: string; input: unknown; output: unknown; error: StoredError | null };
 type VersionRow = {
@@ -295,7 +299,31 @@ async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns
     sql`select node_id, iteration, status, case when node_type = 'for_each' then input end as input, output, error from node_runs where run_id = ${runId}`,
   ]);
   if (!runs[0]) return null;
-  return { run: runs[0] as unknown as RunRow, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
+  const run = runs[0] as unknown as Omit<RunRow, "vars">;
+  const vars = await readVariables(sql, run.workspace_id, run.env, variableNames([run.definition, run.test]));
+  return { run: { ...run, vars }, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
+}
+
+/**
+ * The values of the named workspace variables in `env` (else their default), read as their types. Secrets are never read
+ * here (they share the table); a variable without a value, or whose value does not read as its type, is left out, so an
+ * expression that needs it fails with "has no value". Read at every step: a changed value is used from the next step on.
+ */
+async function readVariables(sql: Sql, workspaceId: string, env: string, names: string[]): Promise<Record<string, unknown>> {
+  if (names.length === 0) return {};
+  const rows = await sql`
+    select v.name, v.type, coalesce(own.value, def.value) as value
+    from variables v
+      left join variable_values own on own.variable_id = v.id and own.environment = ${env}
+      left join variable_values def on def.variable_id = v.id and def.environment = '*'
+    where v.workspace_id = ${workspaceId} and v.kind = 'variable' and v.name = any(${names}::text[])`;
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    if (typeof row.value !== "string") continue;
+    const value = variableValue(row.type, row.value);
+    if (value !== undefined) out[row.name] = value;
+  }
+  return out;
 }
 
 const ended = (row: NodeRunRow) => row.status === "succeeded" || row.status === "warning";
@@ -327,6 +355,7 @@ function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: R
       trigger: run.trigger_data ?? {},
       run: { id: runId, no: run.no, env: run.env },
       nodes: Object.fromEntries(Object.entries(outputs).map(([id, output]) => [id, { output }])),
+      vars: run.vars,
     },
   };
 }

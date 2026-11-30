@@ -185,8 +185,8 @@ export type Issue = { nodeId: string | null; path: string; message: string };
 
 // ---------------------------------------------------------------------------
 // Expressions: the inside of each `{{ … }}` is JSONata (https://jsonata.org), read against the scope
-// `{ input, trigger, nodes, run }`: {{ input.x }} · {{ trigger.body.x }} · {{ nodes.<id>.output.items[0].name }}
-// · {{ "Hi " & input.name }} · {{ input.vip ? "VIP" : "guest" }} · {{ $number(input.age) }} · {{ $count(nodes.a.output.items) }}.
+// `{ input, trigger, nodes, run, vars }`: {{ input.x }} · {{ trigger.body.x }} · {{ nodes.<id>.output.items[0].name }}
+// · {{ vars.API_BASE }} · {{ "Hi " & input.name }} · {{ input.vip ? "VIP" : "guest" }} · {{ $number(input.age) }} · {{ $count(nodes.a.output.items) }}.
 // A node id or field that is not a plain name goes in backticks: {{ nodes.`my-node`.output }}.
 // ---------------------------------------------------------------------------
 
@@ -197,6 +197,11 @@ export type Scope = {
   trigger: unknown;
   run: { id: string; no: number | null; env: string };
   nodes: Record<string, { output: unknown }>;
+  /**
+   * The workspace variables the expressions read, by name: the value of the run's environment, else the default, read as
+   * the variable's type (`variableValue`). A variable without a value is absent. Secrets are never here.
+   */
+  vars: Record<string, unknown>;
 };
 
 /** An expression cannot be read, names a value that is missing, fails, or uses something not available. Retrying cannot fix it. */
@@ -208,7 +213,7 @@ export type ExpressionRef = { root: string; segments: (string | number)[] };
 /** One piece of a text: plain text, or the inside of one `{{ … }}`. */
 export type TemplatePart = { kind: "text"; text: string } | { kind: "expr"; source: string };
 
-const ROOTS = ["input", "trigger", "nodes", "run"];
+const ROOTS = ["input", "trigger", "nodes", "run", "vars"];
 /** Evaluation steps and nesting allowed for one expression (Workers stop the clock during CPU work, so steps, not time). */
 const MAX_STEPS = 100_000;
 const MAX_DEPTH = 200;
@@ -319,12 +324,13 @@ function compile(source: string): { expression: ReturnType<typeof jsonata>; refs
   const refs: ExpressionRef[] = [];
   collectRefs(expression.ast(), true, refs);
   for (const { root, segments } of refs) {
-    if (root === "vars" || root === "secrets") throw new ExpressionError(`"${root}" is not an expression: a node reads secrets and variables by name, in the environment of the run.`);
+    if (root === "secrets") throw new ExpressionError(`"secrets" is not an expression: a node reads secrets by name (its Resources tab), in the environment of the run.`);
     if (root === "files") throw new ExpressionError(`"files" is not an expression: choose the file or its folder in the node's Resources tab.`);
-    if (!ROOTS.includes(root)) throw new ExpressionError(`Unknown source "${root}" in "{{ ${text} }}". Use input, trigger, nodes or run.`);
+    if (!ROOTS.includes(root)) throw new ExpressionError(`Unknown source "${root}" in "{{ ${text} }}". Use input, trigger, nodes, run or vars.`);
     if (root === "nodes" && (typeof segments[0] !== "string" || segments[1] !== "output")) {
       throw new ExpressionError(`"{{ ${text} }}" must look like nodes.<id>.output...`);
     }
+    if (root === "vars" && typeof segments[0] !== "string") throw new ExpressionError(`"{{ ${text} }}" must look like vars.<NAME>...`);
   }
   return { expression, refs };
 }
@@ -406,6 +412,39 @@ export function collectExpressions(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(collectExpressions);
   if (value !== null && typeof value === "object") return Object.values(value).flatMap(collectExpressions);
   return [];
+}
+
+/**
+ * The names of the workspace variables the expressions inside a value read (`{{ vars.NAME… }}`), sorted. Expressions that
+ * cannot be read are skipped (the graph check reports them). Used to load only the variables a run needs.
+ */
+export function variableNames(value: unknown): string[] {
+  const names = new Set<string>();
+  for (const source of collectExpressions(value)) {
+    try {
+      for (const ref of parseExpression(source)) if (ref.root === "vars" && typeof ref.segments[0] === "string") names.add(ref.segments[0]);
+    } catch (error) {
+      if (!(error instanceof ExpressionError)) throw error;
+    }
+  }
+  return [...names].sort();
+}
+
+/** A stored variable value (canonical text of its type: `30`, `true`, JSON) read as its type; undefined when it does not read. */
+export function variableValue(type: string, text: string): unknown {
+  if (type === "number") {
+    const number = Number(text);
+    return text.trim() === "" || !Number.isFinite(number) ? undefined : number;
+  }
+  if (type === "boolean") return text === "true" ? true : text === "false" ? false : undefined;
+  if (type === "json") {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  }
+  return text;
 }
 
 /**
@@ -665,7 +704,7 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
   }
   for (const node of graph.nodes) if (!reached.has(node.id)) add(node.id, "nodes", `Node "${node.id}" cannot be reached from a trigger.`);
 
-  // Expressions: valid syntax, no vars/secrets (nodes read them by name), and only nodes that come before.
+  // Expressions: valid syntax, no secrets or files (nodes read them by name), and only nodes that come before.
   const ancestors = (id: string): Set<string> => {
     const seen = new Set<string>();
     const walk = [id];
