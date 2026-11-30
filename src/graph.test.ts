@@ -22,6 +22,8 @@ import {
   startState,
   templateParts,
   validateGraph,
+  variableNames,
+  variableValue,
   type Graph,
   type NodeStatus,
   type Scope,
@@ -54,6 +56,7 @@ const scope: Scope = {
   trigger: { body: { who: "hook" }, headers: { "x-event": "push" }, query: {} },
   run: { id: "run_1", no: 7, env: "production" },
   nodes: { a: { output: { items: [{ price: 10 }, { price: 20 }], total: 2 } } },
+  vars: { API_BASE: "https://api.example.com", LIMIT: 3, CONFIG: { region: "sg" } },
 };
 
 test("validateGraph accepts a good graph and ignores positions", () => {
@@ -76,7 +79,7 @@ test("validateGraph reports every kind of mistake", () => {
   assert.match(messages({ ...g, edges: g.edges.filter((e) => (e as { source: string }).source !== "b") }).join("|"), /Merge "join" needs at least two/);
 });
 
-test("validateGraph checks expressions: syntax, upstream only, no vars or secrets", () => {
+test("validateGraph checks expressions: syntax, upstream only, vars but no secrets", () => {
   const withInput = (value: string) => ({
     nodes: [trigger(), action("a", { x: { mode: "expr", value } }), action("b")],
     edges: [edge("t", "a"), edge("a", "b")],
@@ -85,6 +88,8 @@ test("validateGraph checks expressions: syntax, upstream only, no vars or secret
   assert.match(validateGraph(withInput("{{ nodes.b.output.y }}")).issues[0].message, /does not come before/);
   assert.match(validateGraph(withInput("{{ nodes.ghost.output.y }}")).issues[0].message, /unknown node "ghost"/);
   assert.match(validateGraph(withInput("{{ secrets.KEY }}")).issues[0].message, /is not an expression/);
+  assert.deepEqual(validateGraph(withInput("{{ vars.API_BASE & input.path }}")).issues, []);
+  assert.match(validateGraph(withInput("{{ vars }}")).issues[0].message, /vars.<NAME>/);
   assert.match(validateGraph(withInput("{{ nodes.b.y }}")).issues[0].message, /nodes.<id>.output/);
   assert.match(validateGraph(withInput("{{ foo.bar }}")).issues[0].message, /Unknown source/);
 });
@@ -111,6 +116,20 @@ test("expressions: paths, arrays, whole vs part", async () => {
   assert.equal(await resolveValue("{{ run.no }}", scope), 7);
   assert.equal(await resolveValue("Hi {{ input.name }}, #{{ run.no }}", scope), "Hi An, #7");
   assert.deepEqual(await resolveValue({ a: ["{{ input.n }}"], b: 1 }, scope), { a: [5], b: 1 });
+});
+
+test("expressions: workspace variables", async () => {
+  assert.equal(await resolveValue("{{ vars.API_BASE }}/users", scope), "https://api.example.com/users");
+  assert.equal(await resolveValue("{{ vars.LIMIT * 2 }}", scope), 6);
+  assert.equal(await resolveValue("{{ vars.CONFIG.region }}", scope), "sg");
+  await assert.rejects(resolveValue("{{ vars.MISSING }}", scope), /has no value/);
+  assert.equal(await resolveValue("{{ vars.MISSING }}", scope, "optional"), undefined);
+  assert.deepEqual(variableNames({ a: "{{ vars.B & vars.A }}", b: ["{{ vars.A.x }}", "{{ input.x }}", "{{ bad &"], c: 1 }), ["A", "B"]);
+  assert.equal(variableValue("number", "30"), 30);
+  assert.equal(variableValue("number", "x"), undefined);
+  assert.equal(variableValue("boolean", "false"), false);
+  assert.deepEqual(variableValue("json", '{"a":1}'), { a: 1 });
+  assert.equal(variableValue("string", "30"), "30");
 });
 
 test("expressions are JSONata: concatenation, conditions, functions, constructors", async () => {
@@ -211,7 +230,7 @@ async function simulate(raw: unknown, trig: unknown, options: { fail?: string[] 
   const outputs: Record<string, unknown> = {};
   const ran: string[] = [];
   const waves: string[][] = [];
-  const scopeNow = (): Scope => ({ input: trig, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(outputs).map(([k, v]) => [k, { output: v }])) });
+  const scopeNow = (): Scope => ({ input: trig, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(outputs).map(([k, v]) => [k, { output: v }])), vars: {} });
   for (let guard = 0; guard < 50; guard++) {
     const { ready } = planNext(g, state);
     if (ready.length === 0) break;
@@ -367,7 +386,7 @@ test("run: for each runs the loop once per item and the gather collects them in 
   const outer = outerGraph(g);
   const state = startState(outer);
   const outputs: Record<string, unknown> = {};
-  const scopeOf = (nodes: Record<string, unknown>): Scope => ({ input: { urls }, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, { output: v }])) });
+  const scopeOf = (nodes: Record<string, unknown>): Scope => ({ input: { urls }, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, { output: v }])), vars: {} });
   const perItem: Record<string, unknown>[] = [];
   for (let guard = 0; guard < 20; guard++) {
     const { ready } = planNext(outer, state);
