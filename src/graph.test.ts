@@ -9,7 +9,12 @@ import {
   evaluateIf,
   evaluateSwitch,
   ExpressionError,
+  gatherOutput,
+  itemStartState,
+  loopGraph,
+  loopOf,
   mergeOutput,
+  outerGraph,
   parseExpression,
   planNext,
   resolveInputs,
@@ -295,4 +300,108 @@ test("planNext does nothing for a node that already ended", () => {
   state.status.set("a", "succeeded");
   assert.deepEqual(planNext(graph as Graph, state).ready, []);
   assert.equal(emptyState().status.size, 0);
+});
+
+// ---------------------------------------------------------------------------
+// For each
+// ---------------------------------------------------------------------------
+
+/** trigger → list → each(for_each) → fetch → diff → gather(merge gather) → alert */
+const looping = (extra: { items?: unknown; onItemError?: "stop" | "continue" } = {}): unknown => ({
+  nodes: [
+    trigger(),
+    action("list"),
+    { id: "each", type: "for_each", data: { items: extra.items ?? "{{ input.urls }}", concurrency: 2, onItemError: extra.onItemError ?? "continue" } },
+    action("fetch", { url: { mode: "expr", value: "{{ nodes.each.output.item }}" }, i: { mode: "expr", value: "{{ nodes.each.output.index }}" } }),
+    action("diff", { page: { mode: "expr", value: "{{ nodes.fetch.output.echo.url }}" } }),
+    { id: "gather", type: "merge", data: { mode: "gather" } },
+    action("alert", { all: { mode: "expr", value: "{{ nodes.gather.output.results }}" } }),
+  ],
+  edges: [edge("t", "list"), edge("list", "each"), edge("each", "fetch", "each"), edge("fetch", "diff"), edge("diff", "gather"), edge("gather", "alert")],
+});
+
+test("for each: the loop, the outer graph and the item graph", () => {
+  const { graph, issues } = validateGraph(looping());
+  assert.deepEqual(issues, []);
+  const g = graph as Graph;
+  assert.deepEqual(Object.fromEntries(loopOf(g)), { fetch: "each", diff: "each" });
+  const outer = outerGraph(g);
+  assert.deepEqual(outer.nodes.map((n) => n.id), ["t", "list", "each", "gather", "alert"]);
+  assert.deepEqual(outer.edges.map((e) => `${e.source}:${e.sourceHandle}>${e.target}`), ["t:out>list", "list:out>each", "each:out>gather", "gather:out>alert"]);
+  const inner = loopGraph(g, "each");
+  assert.deepEqual(inner.nodes.map((n) => n.id), ["each", "fetch", "diff"]);
+  assert.deepEqual(planNext(inner, itemStartState("each")).ready, ["fetch"]);
+  assert.deepEqual(planNext(outer, startState(outer)).ready, ["list"]);
+  // Without a gather the loop runs to the end.
+  const open = { nodes: [trigger(), { id: "each", type: "for_each", data: { items: [1] } }, action("a"), action("b")], edges: [edge("t", "each"), edge("each", "a", "each"), edge("a", "b")] };
+  assert.deepEqual(validateGraph(open).issues, []);
+  assert.deepEqual(Object.fromEntries(loopOf(validateGraph(open).graph as Graph)), { a: "each", b: "each" });
+});
+
+test("for each: validation", () => {
+  const messages = (raw: unknown) => validateGraph(raw).issues.map((i) => i.message).join("\n");
+  const base = looping() as { nodes: { id: string; type: string; data: Record<string, unknown> }[]; edges: ReturnType<typeof edge>[] };
+  // An edge into the loop from outside.
+  assert.match(messages({ ...base, edges: [...base.edges, edge("list", "diff")] }), /can only get edges from nodes of that loop/);
+  // Reading a loop node after the gather.
+  const late = { ...base, nodes: base.nodes.map((n) => (n.id === "alert" ? action("alert", { x: { mode: "expr", value: "{{ nodes.diff.output }}" } }) : n)) };
+  assert.match(messages(late), /runs once per item: read its results from the Merge/);
+  // A gather fed from outside a loop, or by two edges.
+  const lone = { nodes: [trigger(), action("a"), { id: "g", type: "merge", data: { mode: "gather" } }], edges: [edge("t", "a"), edge("a", "g")] };
+  assert.match(messages(lone), /gathers items/);
+  assert.match(messages({ ...base, edges: [...base.edges, edge("fetch", "gather")] }), /gathers items/);
+  // Nested loops.
+  const nested = {
+    nodes: [trigger(), { id: "outer", type: "for_each", data: { items: [1] } }, { id: "inner", type: "for_each", data: { items: [2] } }, action("a")],
+    edges: [edge("t", "outer"), edge("outer", "inner", "each"), edge("inner", "a", "each")],
+  };
+  assert.match(messages(nested), /inside a For each is not supported/);
+  // Settings are checked by the schema.
+  assert.equal(validateGraph({ nodes: [trigger(), { id: "e", type: "for_each", data: { items: [], concurrency: 50 } }], edges: [edge("t", "e")] }).graph, null);
+});
+
+test("run: for each runs the loop once per item and the gather collects them in order", async () => {
+  const { graph } = validateGraph(looping());
+  const g = graph as Graph;
+  const urls = ["u0", "u1", "u2"];
+  const outer = outerGraph(g);
+  const state = startState(outer);
+  const outputs: Record<string, unknown> = {};
+  const scopeOf = (nodes: Record<string, unknown>): Scope => ({ input: { urls }, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, { output: v }])) });
+  const perItem: Record<string, unknown>[] = [];
+  for (let guard = 0; guard < 20; guard++) {
+    const { ready } = planNext(outer, state);
+    if (ready.length === 0) break;
+    for (const id of ready) {
+      const node = g.nodes.find((n) => n.id === id)!;
+      if (node.type === "for_each") {
+        const items = (await resolveValue(node.data.items, scopeOf(outputs), "strict")) as unknown[];
+        for (const [index, item] of items.entries()) {
+          const inner = loopGraph(g, id);
+          const itemState = itemStartState(id);
+          const mine: Record<string, unknown> = { [id]: { item, index } };
+          perItem[index] = mine;
+          for (let k = 0; k < 10; k++) {
+            const next = planNext(inner, itemState).ready;
+            if (!next.length) break;
+            for (const n of next) {
+              const a = g.nodes.find((x) => x.id === n)!;
+              if (a.type === "action") mine[n] = { echo: await resolveInputs(a.data.inputs, scopeOf({ ...outputs, ...mine })) };
+              itemState.status.set(n, item === "u1" && n === "fetch" ? "failed" : "succeeded");
+            }
+          }
+        }
+      } else if (node.type === "merge") {
+        outputs[id] = gatherOutput(perItem.map((mine, index) => (index === 1 ? null : mine.diff)), [{ index: 1, item: "u1", node: "fetch", error: { code: "X", message: "x" } }]);
+      } else if (node.type === "action") outputs[id] = { echo: await resolveInputs(node.data.inputs, scopeOf(outputs)) };
+      state.status.set(id, "succeeded");
+    }
+  }
+  assert.deepEqual((perItem[2].fetch as { echo: unknown }).echo, { url: "u2", i: 2 });
+  assert.equal(perItem[1].diff, undefined, "the failed item stops at fetch");
+  const gathered = outputs.gather as { results: unknown[]; count: number };
+  assert.equal(gathered.count, 3);
+  assert.deepEqual(gathered.results[0], { echo: { page: "u0" } });
+  assert.equal(gathered.results[1], null);
+  assert.deepEqual((outputs.alert as { echo: { all: unknown[] } }).echo.all.length, 3);
 });

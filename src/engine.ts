@@ -10,15 +10,21 @@ import { callbackUrl } from "./callback-url";
 import type { Query, Sql } from "./db";
 import {
   emptyState,
+  gatherOutput,
   graphSchema,
   evaluateIf,
   evaluateSwitch,
   ExpressionError,
+  loopGraph,
+  loopOf,
   mergeOutput,
+  outerGraph,
   planNext,
   resolveInputs,
+  resolveValue,
   validateGraph,
   type ActionNode,
+  type ForEachNode,
   type Graph,
   type GraphNode,
   type NodeStatus,
@@ -119,6 +125,17 @@ export function fromWire(wire: WireState): RunState {
 
 /** What one node ended as, sent back to the function body. `taken` is set for `if` / `switch`. */
 export type NodeEnd = { id: string; status: NodeStatus; taken?: string | null };
+
+/** Where a step works inside a For each loop: item `iteration` of For each `forEachId`. Null outside loops. */
+export type At = { forEachId: string; iteration: number } | null;
+
+/** Result of the `each:<id>` step: how many items the loop runs, or how the For each ended the run. */
+export type ForEachStart = { kind: "items"; count: number } | { kind: "ended"; result: StepResult };
+
+/** The graph a step schedules on: the outer graph, or the graph of one item. */
+function scheduleGraph(graph: Graph, at: At): Graph {
+  return at ? loopGraph(graph, at.forEachId) : outerGraph(graph);
+}
 
 /** Result of a `node:<id>` or `flow:<n>` step. */
 export type StepResult = {
@@ -248,7 +265,7 @@ type RunRow = {
   workflow_version: number;
   definition: unknown;
 };
-type NodeRunRow = { node_id: string; status: string; output: unknown; error: StoredError | null };
+type NodeRunRow = { node_id: string; iteration: number | null; status: string; input: unknown; output: unknown; error: StoredError | null };
 type VersionRow = {
   id: string;
   key: string;
@@ -274,15 +291,33 @@ async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns
     sql`select r.workspace_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
         from runs r join workflows w on w.id = r.workflow_id join workflow_versions wv on wv.id = r.workflow_version_id
         where r.id = ${runId}`,
-    sql`select node_id, status, output, error from node_runs where run_id = ${runId}`,
+    // `input` of a For each holds its items; other inputs are not needed between steps.
+    sql`select node_id, iteration, status, case when node_type = 'for_each' then input end as input, output, error from node_runs where run_id = ${runId}`,
   ]);
   if (!runs[0]) return null;
   return { run: runs[0] as unknown as RunRow, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
 }
 
-function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: Record<string, unknown> = {}): { scope: Scope; outputs: Record<string, unknown> } {
+const ended = (row: NodeRunRow) => row.status === "succeeded" || row.status === "warning";
+
+/** Items of a For each, from its node run (written by `each:<id>`). */
+function itemsOf(nodeRuns: NodeRunRow[], forEachId: string): unknown[] {
+  const row = nodeRuns.find((candidate) => candidate.node_id === forEachId && candidate.iteration === null);
+  const items = (row?.input as { items?: unknown } | null)?.items;
+  return Array.isArray(items) ? items : [];
+}
+
+/**
+ * Outputs a step reads. Outside loops: every node run outside loops. Inside item `at.iteration`, also the node runs of
+ * that item, and the For each reads `{ item, index }`.
+ */
+function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: Record<string, unknown> = {}, at: At = null): { scope: Scope; outputs: Record<string, unknown> } {
   const outputs: Record<string, unknown> = {};
-  for (const row of nodeRuns) if (row.status === "succeeded" || row.status === "warning") outputs[row.node_id] = row.output;
+  for (const row of nodeRuns) if (row.iteration === null && ended(row)) outputs[row.node_id] = row.output;
+  if (at) {
+    for (const row of nodeRuns) if (row.iteration === at.iteration && ended(row)) outputs[row.node_id] = row.output;
+    outputs[at.forEachId] = { item: itemsOf(nodeRuns, at.forEachId)[at.iteration] ?? null, index: at.iteration };
+  }
   Object.assign(outputs, run.test?.outputs ?? {}, extra);
   return {
     outputs,
@@ -308,15 +343,15 @@ function capped(value: unknown): unknown {
 // ---------------------------------------------------------------------------
 
 /** `error`: why a node failed before its Worker was called (an input expression, an unknown version); kept when absent. */
-type Written = { id: string; type: string; label: string | null; status: NodeStatus; output?: unknown; error?: StoredError };
+type Written = { id: string; type: string; label: string | null; status: NodeStatus; output?: unknown; error?: StoredError; iteration?: number | null };
 
 /** Inserts or updates node runs that did not call a node Worker: if / switch / merge, skipped, cancelled. */
 function writeNodeRuns(sql: Sql, runId: string, rows: Written[]) {
   return rows.map(
     (row) => sql`
-      insert into node_runs (id, run_id, node_id, node_type, label, status, output, error, finished_at)
-      values (${uuidv7()}, ${runId}, ${row.id}, ${row.type}, ${row.label}, ${row.status}, ${row.output === undefined ? null : json(row.output)}::jsonb, ${row.error ? json(row.error) : null}::jsonb, now())
-      on conflict (run_id, node_id) do update
+      insert into node_runs (id, run_id, node_id, iteration, node_type, label, status, output, error, finished_at)
+      values (${uuidv7()}, ${runId}, ${row.id}, ${row.iteration ?? null}::int, ${row.type}, ${row.label}, ${row.status}, ${row.output === undefined ? null : json(row.output)}::jsonb, ${row.error ? json(row.error) : null}::jsonb, now())
+      on conflict (run_id, node_id, iteration) do update
         set status = excluded.status, output = excluded.output, error = coalesce(excluded.error, node_runs.error), finished_at = now()`,
   );
 }
@@ -325,28 +360,53 @@ function labelOf(node: GraphNode): string | null {
   return ("label" in node.data && node.data.label) || null;
 }
 
-function rowsForSkipped(graph: Graph, ids: string[]): Written[] {
+/** Rows of skipped nodes (`graph`: the whole graph). A For each skipped outside loops skips its loop too. */
+function rowsForSkipped(graph: Graph, ids: string[], iteration: number | null = null): Written[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  return ids.flatMap((id) => {
+  const loop = loopOf(graph);
+  const all = iteration === null ? ids.flatMap((id) => [id, ...[...loop].filter(([, forEach]) => forEach === id).map(([member]) => member)]) : ids;
+  return all.flatMap((id) => {
     const node = byId.get(id);
-    return node && node.type !== "trigger" ? [{ id, type: node.type, label: labelOf(node), status: "skipped" as const }] : [];
+    return node && node.type !== "trigger" ? [{ id, type: node.type, label: labelOf(node), status: "skipped" as const, iteration }] : [];
   });
 }
 
 /**
- * Decides every built-in node that is ready, and the built-ins that become ready after them,
- * without touching the database. Returns what to write and what to tell the function body.
+ * Output of a gather Merge: the output of the node that feeds it for every item (null when the item did not get there),
+ * and the items that failed in the loop.
  */
-export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope, outputs: Record<string, unknown>) {
+function gatherFrom(graph: Graph, nodeRuns: NodeRunRow[], gatherId: string) {
+  const loop = loopOf(graph);
+  const source = graph.edges.find((edge) => edge.target === gatherId)?.source ?? "";
+  const forEachId = loop.get(source) ?? source;
+  const items = itemsOf(nodeRuns, forEachId);
+  const results = items.map((_, index) => {
+    const row = nodeRuns.find((candidate) => candidate.node_id === source && candidate.iteration === index);
+    return row && ended(row) ? row.output : null;
+  });
+  const errors = nodeRuns
+    .filter((row) => row.iteration !== null && row.status === "failed" && loop.get(row.node_id) === forEachId)
+    .sort((a, b) => (a.iteration as number) - (b.iteration as number))
+    .map((row) => ({ index: row.iteration as number, item: items[row.iteration as number] ?? null, node: row.node_id, error: row.error ?? { code: "NODE_FAILED", message: "The node failed." } }));
+  return gatherOutput(results, errors);
+}
+
+/**
+ * Decides every built-in node that is ready, and the built-ins that become ready after them, without touching the
+ * database. `graph` is the graph the step schedules on; `gather` gives the output of a gather Merge. A For each is not
+ * decided here: it runs its own steps, like an action. Returns what to write and what to tell the function body.
+ */
+export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope, outputs: Record<string, unknown>, gather: (id: string) => unknown = () => null, iteration: number | null = null) {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const runsItself = (node: GraphNode | undefined) => node?.type === "action" || node?.type === "for_each";
   const ends: NodeEnd[] = [];
   const writes: Written[] = [];
   const skipped: string[] = [];
   for (let guard = 0; guard < graph.nodes.length + 1; guard++) {
     const plan = planNext(graph, state);
     skipped.push(...plan.skipped);
-    const builtIns = plan.ready.map((id) => byId.get(id) as GraphNode).filter((node) => node.type !== "action");
-    if (builtIns.length === 0) return { ends, writes, skipped, readyActions: plan.ready.filter((id) => byId.get(id)?.type === "action") };
+    const builtIns = plan.ready.map((id) => byId.get(id) as GraphNode).filter((node) => !runsItself(node));
+    if (builtIns.length === 0) return { ends, writes, skipped, readyActions: plan.ready.filter((id) => runsItself(byId.get(id))) };
     for (const node of builtIns) {
       let output: unknown;
       let taken: string | null | undefined;
@@ -357,33 +417,110 @@ export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope
         taken = await evaluateSwitch(node, scope);
         output = { taken };
       } else {
-        output = mergeOutput(node.id, graph, state, outputs);
+        output = node.type === "merge" && node.data.mode === "gather" ? gather(node.id) : mergeOutput(node.id, graph, state, outputs);
         outputs[node.id] = output;
         scope.nodes[node.id] = { output };
       }
       state.status.set(node.id, "succeeded");
       if (taken !== undefined) state.taken.set(node.id, taken);
       ends.push({ id: node.id, status: "succeeded", ...(taken !== undefined ? { taken } : {}) });
-      writes.push({ id: node.id, type: node.type, label: labelOf(node), status: "succeeded", output });
+      writes.push({ id: node.id, type: node.type, label: labelOf(node), status: "succeeded", output, iteration });
     }
   }
   throw new Error("Built-in nodes did not settle.");
 }
 
-/** A `flow:<n>` step: decides the ready built-ins and records them and the skipped nodes. */
-export async function runBuiltIns(sql: Sql, runId: string, wire: WireState, pendingSkips: string[]): Promise<StepResult> {
+/**
+ * A `flow:<n>` step (outside loops) or `flow:<forEach>#<i>:<n>` (item `i`): decides the ready built-ins and records them
+ * and the skipped nodes.
+ */
+export async function runBuiltIns(sql: Sql, runId: string, wire: WireState, pendingSkips: string[], at: At = null): Promise<StepResult> {
   const read = await readRun(sql, runId);
   if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
   const { graph } = graphOfRun(read.run.definition, read.run.test);
   if (!graph) throw new Error("The definition was valid at load time.");
 
   const state = fromWire(wire);
-  const { scope, outputs } = buildScope(read.run, runId, read.nodeRuns);
-  const decided = await decideBuiltIns(graph, state, scope, outputs);
-  const rows = [...rowsForSkipped(graph, [...pendingSkips, ...decided.skipped]), ...decided.writes];
+  const iteration = at?.iteration ?? null;
+  const { scope, outputs } = buildScope(read.run, runId, read.nodeRuns, {}, at);
+  const decided = await decideBuiltIns(scheduleGraph(graph, at), state, scope, outputs, (id) => gatherFrom(graph, read.nodeRuns, id), iteration);
+  const rows = [...rowsForSkipped(graph, [...pendingSkips, ...decided.skipped], iteration), ...decided.writes];
   const queries = writeNodeRuns(sql, runId, rows);
   if (queries.length) await sql.transaction(queries);
   return { ends: decided.ends, finished: false };
+}
+
+// ---------------------------------------------------------------------------
+// For each
+// ---------------------------------------------------------------------------
+
+/**
+ * The `each:<id>` step: resolves the items of a For each and records its node run (`input = { items }`). Items that are
+ * not an array, or more than `maxItems`, fail the run here.
+ */
+export async function startForEach(sql: Sql, runId: string, nodeId: string, skips: string[]): Promise<ForEachStart> {
+  const read = await readRun(sql, runId);
+  if (!read) return { kind: "ended", result: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
+  const { run, nodeRuns } = read;
+  const { graph } = graphOfRun(run.definition, run.test);
+  if (!graph) throw new Error("The definition was valid at load time.");
+  const node = graph.nodes.find((candidate): candidate is ForEachNode => candidate.id === nodeId && candidate.type === "for_each");
+  if (!node) throw new Error(`Node "${nodeId}" is not a For each of the workflow.`);
+  const label = node.data.label ?? null;
+  const skipRows = writeNodeRuns(sql, runId, rowsForSkipped(graph, skips));
+
+  // The step ran again after its work was done.
+  const existing = nodeRuns.find((row) => row.node_id === nodeId && row.iteration === null && row.input != null);
+  if (existing) return { kind: "items", count: itemsOf(nodeRuns, nodeId).length };
+
+  const fail = async (error: StoredError): Promise<ForEachStart> => {
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "for_each", label, status: "failed", error }])]);
+    await failRunAt(sql, runId, null, error);
+    return { kind: "ended", result: { ends: [{ id: nodeId, status: "failed" }], finished: true, failed: error } };
+  };
+  if (run.status === "failed" || run.status === "cancelled") {
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "for_each", label, status: "cancelled" }])]);
+    return { kind: "ended", result: { ends: [{ id: nodeId, status: "cancelled" }], finished: true } };
+  }
+  let items: unknown;
+  try {
+    items = await resolveValue(node.data.items, buildScope(run, runId, nodeRuns).scope, "strict");
+  } catch (error) {
+    if (!(error instanceof ExpressionError)) throw error;
+    return fail({ code: "EXPRESSION_ERROR", message: `For each "${nodeId}": ${error.message}` });
+  }
+  if (!Array.isArray(items)) return fail({ code: "NOT_AN_ARRAY", message: `For each "${nodeId}": items must be an array, got ${items === null ? "null" : typeof items}.` });
+  if (items.length > node.data.maxItems) return fail({ code: "TOO_MANY_ITEMS", message: `For each "${nodeId}": ${items.length} items, more than its max of ${node.data.maxItems}.` });
+
+  await sql.transaction([
+    ...skipRows,
+    sql`insert into node_runs (id, run_id, node_id, iteration, node_type, label, status, input, output)
+        values (${uuidv7()}, ${runId}, ${nodeId}, null, 'for_each', ${label}, 'running', ${json({ items })}::jsonb, ${json({ count: items.length })}::jsonb)
+        on conflict (run_id, node_id, iteration) do update set input = excluded.input, output = excluded.output`,
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`For each "${label ?? nodeId}": ${items.length} item(s)`})`,
+  ]);
+  return { kind: "items", count: items.length };
+}
+
+/**
+ * The `each-end:<id>` step, once every item is done: the For each ends as `warning` when an item failed (and the loop
+ * went on), else `succeeded`. Also tells how each node of the loop did over all items (for realtime updates).
+ */
+export async function endForEach(sql: Sql, runId: string, nodeId: string): Promise<StepResult> {
+  const read = await readRun(sql, runId);
+  if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
+  const { graph } = graphOfRun(read.run.definition, read.run.test);
+  if (!graph) throw new Error("The definition was valid at load time.");
+  const loop = loopOf(graph);
+  const members = [...loop].filter(([, forEach]) => forEach === nodeId).map(([member]) => member);
+  const rows = read.nodeRuns.filter((row) => row.iteration !== null && members.includes(row.node_id));
+  const status: NodeStatus = rows.some((row) => row.status === "failed") ? "warning" : "succeeded";
+  await sql`update node_runs set status = ${status}, finished_at = now() where run_id = ${runId} and node_id = ${nodeId} and iteration is null`;
+  const memberEnds: NodeEnd[] = members.map((member) => {
+    const statuses = rows.filter((row) => row.node_id === member).map((row) => row.status);
+    return { id: member, status: statuses.includes("failed") ? "warning" : statuses.some((s) => s === "succeeded" || s === "warning") ? "succeeded" : "skipped" };
+  });
+  return { ends: [{ id: nodeId, status }, ...memberEnds], finished: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +542,8 @@ type ActionOptions = {
   solo: boolean;
   /** Nodes already found skipped, to be recorded by this step. */
   skips: string[];
+  /** Item of a For each loop the node runs for; absent outside loops. */
+  at?: At;
 };
 
 /** Records a failure that ends the run: the node run, the run, and node runs still running. */
@@ -429,10 +568,15 @@ type ActionScope = {
   label: string;
   /** Skipped nodes this step records with its first write. */
   skipRows: Query[];
+  /** The item this node run is for, inside a For each loop. */
+  at: At;
+  /** `iteration` of the node run: the item, or null outside loops. */
+  iteration: number | null;
 };
 
 /** Reads the run and the node; ends the step when there is nothing to do (run gone, node gone, run over). */
-async function beginAction(sql: Sql, runId: string, nodeId: string, skips: string[]): Promise<{ ended: StepResult } | { scope: ActionScope }> {
+async function beginAction(sql: Sql, runId: string, nodeId: string, skips: string[], at: At = null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
+  const iteration = at?.iteration ?? null;
   const read = await readRun(sql, runId);
   if (!read) return { ended: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
   const { run, nodeRuns } = read;
@@ -444,14 +588,19 @@ async function beginAction(sql: Sql, runId: string, nodeId: string, skips: strin
     await failRunAt(sql, runId, null, error);
     return { ended: { ends: [{ id: nodeId, status: "failed" }], finished: true, failed: error } };
   }
-  const skipRows = writeNodeRuns(sql, runId, rowsForSkipped(graph, skips));
+  const skipRows = writeNodeRuns(sql, runId, rowsForSkipped(graph, skips, iteration));
   const label = node.data.label ?? node.id;
   // A sibling branch failed (or the run was cancelled) while this step was waiting to start: do not call the node.
   if (run.status === "failed" || run.status === "cancelled") {
-    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "cancelled" }])]);
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "cancelled", iteration }])]);
     return { ended: { ends: [{ id: nodeId, status: "cancelled" }], finished: true } };
   }
-  return { scope: { runId, run, nodeRuns, graph, node, label, skipRows } };
+  return { scope: { runId, run, nodeRuns, graph, node, label, skipRows, at, iteration } };
+}
+
+/** The node runs of the node this step runs: for its item inside a loop. */
+function ownRow(scope: ActionScope): NodeRunRow | undefined {
+  return scope.nodeRuns.find((row) => row.node_id === scope.node.id && row.iteration === scope.iteration);
 }
 
 /** How one attempt ended, once recorded. */
@@ -506,7 +655,7 @@ async function settleAttempt(
     return { kind: "ok", end: { id: node.id, status: "warning" }, nodeOutput: null };
   }
   await sql.transaction([...skipRows, attemptRow, log]);
-  return { kind: "ended", result: await finishAfterFailure(sql, scope.runId, node, verdict.error, nodeRunId) };
+  return { kind: "ended", result: await finishAfterFailure(sql, scope, verdict.error, nodeRunId) };
 }
 
 // ---------------------------------------------------------------------------
@@ -608,12 +757,13 @@ async function settleCacheHit(sql: Sql, scope: ActionScope, nodeRunId: string, a
 /** After a node ended well: alone in its wave, the step also decides what follows and may end the run. */
 async function afterNodeEnd(sql: Sql, scope: ActionScope, end: NodeEnd, nodeOutput: unknown, options: ActionOptions): Promise<StepResult> {
   const ends: NodeEnd[] = [end];
-  if (!options.solo) return { ends, finished: false };
+  // Inside a loop the item's own steps decide what follows; only the outer walk may end the run.
+  if (!options.solo || scope.at) return { ends, finished: false };
 
   const state = fromWire(options.wire);
   state.status.set(scope.node.id, end.status);
   const { scope: exprScope, outputs } = buildScope(scope.run, scope.runId, scope.nodeRuns, { [scope.node.id]: nodeOutput });
-  const decided = await decideBuiltIns(scope.graph, state, exprScope, outputs);
+  const decided = await decideBuiltIns(outerGraph(scope.graph), state, exprScope, outputs, (id) => gatherFrom(scope.graph, scope.nodeRuns, id));
   ends.push(...decided.ends);
   const rows = [...rowsForSkipped(scope.graph, decided.skipped), ...decided.writes];
   const queries = writeNodeRuns(sql, scope.runId, rows);
@@ -634,9 +784,9 @@ type Prepared =
   | { kind: "call"; version: VersionRow; input: Record<string, unknown> };
 
 async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
-  const { runId, run, nodeRuns, node, label, skipRows } = scope;
+  const { runId, run, nodeRuns, node, label, skipRows, at, iteration } = scope;
   const nodeId = node.id;
-  const existing = nodeRuns.find((row) => row.node_id === nodeId);
+  const existing = ownRow(scope);
   if (existing && (existing.status === "succeeded" || existing.status === "warning")) {
     // The step ran again after its work was done but before Upstash stored the result.
     return { kind: "end", end: { id: nodeId, status: existing.status as NodeStatus }, nodeOutput: existing.output };
@@ -645,7 +795,7 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
   if (!run.test?.nodeId && run.test && run.pins?.[nodeId] !== undefined) {
     // A test of the whole draft does not call a pinned node: the pinned output stands in for it.
     const pinned = run.pins[nodeId]?.output ?? null;
-    const { scope: exprScope } = buildScope(run, runId, nodeRuns);
+    const { scope: exprScope } = buildScope(run, runId, nodeRuns, {}, at);
     const required = requiredInputs(await loadVersion(sql, node));
     let input: Record<string, unknown> | null = null;
     try {
@@ -655,9 +805,9 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
     }
     await sql.transaction([
       ...skipRows,
-      sql`insert into node_runs (id, run_id, node_id, node_type, label, status, input, output, attempt_count, finished_at)
-          values (${uuidv7()}, ${runId}, ${nodeId}, 'action', ${label}, 'succeeded', ${json(input)}::jsonb, ${json(pinned)}::jsonb, 0, now())
-          on conflict (run_id, node_id) do update set status = 'succeeded', output = excluded.output, finished_at = now()`,
+      sql`insert into node_runs (id, run_id, node_id, iteration, node_type, label, status, input, output, attempt_count, finished_at)
+          values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, 'succeeded', ${json(input)}::jsonb, ${json(pinned)}::jsonb, 0, now())
+          on conflict (run_id, node_id, iteration) do update set status = 'succeeded', output = excluded.output, finished_at = now()`,
       sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Node "${label}" is pinned: its pinned output was used, the node was not called.`})`,
     ]);
     return { kind: "end", end: { id: nodeId, status: "succeeded" }, nodeOutput: pinned };
@@ -665,25 +815,25 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
   const version = await loadVersion(sql, node);
   if (!version) {
     const failure = { code: "NODE_VERSION_NOT_FOUND", message: `Node "${nodeId}" uses ${node.data.nodeKey}@${node.data.version}, which is not registered.` };
-    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure }])]);
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure, iteration }])]);
     await failRunAt(sql, runId, null, failure);
     return { kind: "ended", result: { ends: [{ id: nodeId, status: "failed" }], finished: true, failed: failure } };
   }
-  const { scope: exprScope } = buildScope(run, runId, nodeRuns);
+  const { scope: exprScope } = buildScope(run, runId, nodeRuns, {}, at);
   try {
     return { kind: "call", version, input: await resolveInputs(node.data.inputs, exprScope, requiredInputs(version)) };
   } catch (error) {
     if (!(error instanceof ExpressionError)) throw error;
     const failure = { code: "EXPRESSION_ERROR", message: `Node "${nodeId}": ${error.message}` };
-    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure }])]);
-    return { kind: "ended", result: await finishAfterFailure(sql, runId, node, failure) };
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure, iteration }])]);
+    return { kind: "ended", result: await finishAfterFailure(sql, scope, failure) };
   }
 }
 
 /** Ends the step for a `Prepared` that needs no call. */
 async function endPrepared(sql: Sql, scope: ActionScope, prepared: Exclude<Prepared, { kind: "call" }>, options: ActionOptions): Promise<StepResult> {
   if (prepared.kind === "ended") return prepared.result;
-  if (prepared.kind === "failure") return finishAfterFailure(sql, scope.runId, scope.node, prepared.failure);
+  if (prepared.kind === "failure") return finishAfterFailure(sql, scope, prepared.failure);
   return afterNodeEnd(sql, scope, prepared.end, prepared.nodeOutput, options);
 }
 
@@ -714,10 +864,10 @@ function envelopeFor(scope: ActionScope, version: VersionRow, input: Record<stri
  * throws, so Upstash retries the step. A final failure ends the run and is returned, not thrown.
  */
 export async function executeAction(sql: Sql, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<StepResult> {
-  const begun = await beginAction(sql, runId, nodeId, options.skips);
+  const begun = await beginAction(sql, runId, nodeId, options.skips, options.at ?? null);
   if ("ended" in begun) return begun.ended;
   const { scope } = begun;
-  const { node, label } = scope;
+  const { node, label, iteration } = scope;
 
   const prepared = await prepareCall(sql, scope);
   if (prepared.kind !== "call") return endPrepared(sql, scope, prepared, options);
@@ -731,9 +881,9 @@ export async function executeAction(sql: Sql, runId: string, nodeId: string, cal
   const resourceToken = await newResourceToken();
   const [nodeRun] = await sql`
     with nr as (
-      insert into node_runs (id, run_id, node_id, node_type, label, node_version_id, attempt_count, input)
-      values (${uuidv7()}, ${runId}, ${nodeId}, 'action', ${label}, ${version.id}, 1, ${json(input)}::jsonb)
-      on conflict (run_id, node_id) do update set attempt_count = node_runs.attempt_count + 1
+      insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
+      values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, ${version.id}, 1, ${json(input)}::jsonb)
+      on conflict (run_id, node_id, iteration) do update set attempt_count = node_runs.attempt_count + 1
       returning id, attempt_count
     ), at as (
       insert into attempts (id, node_run_id, attempt, resource_token_hash, resource_token_expires_at)
@@ -748,7 +898,7 @@ export async function executeAction(sql: Sql, runId: string, nodeId: string, cal
   if (attempt > maxAttempts) {
     const failure = { code: "ATTEMPTS_EXHAUSTED", message: `The node failed ${maxAttempts} time(s).` };
     await sql`update node_runs set status = 'failed', error = ${json(failure)}::jsonb, attempt_count = ${maxAttempts}, finished_at = now() where id = ${nodeRunId}`;
-    return finishAfterFailure(sql, runId, node, failure);
+    return finishAfterFailure(sql, scope, failure);
   }
 
   const headers = headersFor(runId, nodeRunId, attempt);
@@ -799,11 +949,11 @@ type AttemptRow = {
   status: string;
 };
 
-async function readAttempt(sql: Sql, runId: string, nodeId: string, attempt: number): Promise<AttemptRow | null> {
+async function readAttempt(sql: Sql, runId: string, nodeId: string, iteration: number | null, attempt: number): Promise<AttemptRow | null> {
   const [row] = await sql`
     select a.id, a.node_run_id, a.accepted_at, a.job_id, a.status_url, a.callback_at, a.callback, a.finished_at, a.status
     from attempts a join node_runs nr on nr.id = a.node_run_id
-    where nr.run_id = ${runId} and nr.node_id = ${nodeId} and a.attempt = ${attempt}`;
+    where nr.run_id = ${runId} and nr.node_id = ${nodeId} and nr.iteration is not distinct from ${iteration}::int and a.attempt = ${attempt}`;
   return (row as unknown as AttemptRow) ?? null;
 }
 
@@ -835,7 +985,7 @@ async function callAgain(callNode: CallNode, env: AsyncEnv, scope: ActionScope, 
  * its callback, or poll it), its output right away (as a sync node would), or an error.
  */
 export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, nodeId: string, attempt: number, plan: AsyncPlan, callNode: CallNode, options: ActionOptions): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, options.skips);
+  const begun = await beginAction(sql, runId, nodeId, options.skips, options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const prepared = await prepareCall(sql, scope);
@@ -848,15 +998,15 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
   const tokenMs = plan.maxWaitMs + plan.timeoutMs + cacheKeyTimeoutMs(scope, version, plan.timeoutMs) + RESOURCE_TOKEN_GRACE_MS;
   await sql`
     with nr as (
-      insert into node_runs (id, run_id, node_id, node_type, label, node_version_id, attempt_count, input)
-      values (${uuidv7()}, ${runId}, ${nodeId}, 'action', ${scope.label}, ${version.id}, ${attempt}, ${json(input)}::jsonb)
-      on conflict (run_id, node_id) do update set attempt_count = greatest(node_runs.attempt_count, excluded.attempt_count)
+      insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
+      values (${uuidv7()}, ${runId}, ${nodeId}, ${scope.iteration}::int, 'action', ${scope.label}, ${version.id}, ${attempt}, ${json(input)}::jsonb)
+      on conflict (run_id, node_id, iteration) do update set attempt_count = greatest(node_runs.attempt_count, excluded.attempt_count)
       returning id
     )
     insert into attempts (id, node_run_id, attempt, resource_token_hash, resource_token_expires_at)
     select ${newId}::uuid, nr.id, ${attempt}, ${newToken.hash}, now() + ${tokenMs} * interval '1 millisecond' from nr
     on conflict (node_run_id, attempt) do nothing`;
-  const row = await readAttempt(sql, runId, nodeId, attempt);
+  const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
   if (!row) throw new Error("The attempt was just written.");
   if (row.accepted_at) return { kind: "accepted", nodeRunId: row.node_run_id };
   const replayed = await replayedAttempt(sql, scope, row, plan, attempt, options);
@@ -926,10 +1076,10 @@ export async function completeAsyncAttempt(
   timedOut: boolean,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, []);
+  const begun = await beginAction(sql, runId, nodeId, [], options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
-  const row = await readAttempt(sql, runId, nodeId, attempt);
+  const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
   if (!row) throw new Error(`Attempt ${attempt} of "${nodeId}" is missing.`);
   const replayed = await replayedAttempt(sql, scope, row, plan, attempt, options);
   if (replayed) return replayed;
@@ -970,10 +1120,10 @@ export async function pollAsyncAttempt(
   callNode: CallNode,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, []);
+  const begun = await beginAction(sql, runId, nodeId, [], options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
-  const row = await readAttempt(sql, runId, nodeId, attempt);
+  const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
   if (!row || !row.status_url || !row.accepted_at) throw new Error(`Attempt ${attempt} of "${nodeId}" was not accepted for polling.`);
   const replayed = await replayedAttempt(sql, scope, row, plan, attempt, options);
   if (replayed) return replayed;
@@ -1008,12 +1158,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** A node failed for good: the run fails with it. */
-async function finishAfterFailure(sql: Sql, runId: string, node: ActionNode, error: StoredError, nodeRunId?: string): Promise<StepResult> {
+/**
+ * A node failed for good: the run fails with it. Unless the node lets the run continue (`onError: continue`, output
+ * null), or it runs for an item of a For each that goes on when an item fails: then only that item stops.
+ */
+async function finishAfterFailure(sql: Sql, scope: ActionScope, error: StoredError, nodeRunId?: string): Promise<StepResult> {
+  const { runId, node, at, iteration } = scope;
+  const label = node.data.label ?? node.id;
   if (node.data.settings.onError === "continue") {
     // An expression error or similar before the node ran: continue with a null output.
-    await sql.transaction(writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label: node.data.label ?? node.id, status: "warning", output: null, error }]));
+    await sql.transaction(writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "warning", output: null, error, iteration }]));
     return { ends: [{ id: node.id, status: "warning" }], finished: false };
+  }
+  const forEach = at ? scope.graph.nodes.find((candidate) => candidate.id === at.forEachId) : undefined;
+  if (forEach?.type === "for_each" && forEach.data.onItemError === "continue") {
+    await sql.transaction([
+      ...writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "failed", error, iteration }]),
+      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Item ${iteration} failed at "${label}": ${error.message}. The other items go on.`})`,
+    ]);
+    return { ends: [{ id: node.id, status: "failed" }], finished: false };
   }
   await failRunAt(sql, runId, nodeRunId ?? null, error);
   return { ends: [{ id: node.id, status: "failed" }], finished: true, failed: error };

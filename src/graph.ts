@@ -58,7 +58,10 @@ const settingsSchema = z
     maxAttempts: z.int().min(1).max(10).nullable().default(null),
     /** Async nodes: milliseconds from the 202 to the result; null inherits the node definition. Ignored for sync nodes. */
     maxWait: z.int().positive().nullable().default(null),
-    /** Seconds a run may reuse the output of an earlier run of this node with the same cache key; 0 does not cache, -1 keeps it forever. Nodes with manifest `cache` only. */
+    /**
+     * How long a run may reuse the output of an earlier run of this node with the same cache key: seconds, 0 does not
+     * cache (default), -1 keeps it forever (until someone clears the node's cache). Nodes with manifest `cache` only.
+     */
     cacheTtl: z.int().min(-1).default(0),
   })
   .default({ onError: "stop", timeout: null, maxAttempts: null, maxWait: null, cacheTtl: 0 });
@@ -116,10 +119,32 @@ const mergeNode = z.object({
   id: nodeIdSchema,
   type: z.literal("merge"),
   position: positionSchema,
-  data: z.object({ label: z.string().optional(), mode: z.enum(["all", "first"]).default("all") }).default({ mode: "all" }),
+  /** `gather` ends a For each loop: it runs once, with the output of its incoming node for every item. */
+  data: z.object({ label: z.string().optional(), mode: z.enum(["all", "first", "gather"]).default("all") }).default({ mode: "all" }),
 });
 
-const nodeSchema = z.discriminatedUnion("type", [triggerNode, actionNode, ifNode, switchNode, mergeNode]);
+/**
+ * Runs every node after its `each` output once per item of `items` (an array), up to a Merge in `gather` mode. For each
+ * item its output is `{ item, index }`.
+ */
+const forEachNode = z.object({
+  id: nodeIdSchema,
+  type: z.literal("for_each"),
+  position: positionSchema,
+  data: z.object({
+    label: z.string().optional(),
+    /** An expression (`{{ … }}`) or a literal that gives an array. */
+    items: z.unknown(),
+    /** Items that run at the same time. */
+    concurrency: z.int().min(1).max(20).default(5),
+    /** More items than this fail the run at the For each. */
+    maxItems: z.int().min(1).max(1000).default(500),
+    /** `stop`: an item that fails fails the run. `continue`: the item stops there and the other items go on. */
+    onItemError: z.enum(["stop", "continue"]).default("stop"),
+  }),
+});
+
+const nodeSchema = z.discriminatedUnion("type", [triggerNode, actionNode, ifNode, switchNode, mergeNode, forEachNode]);
 
 const edgeSchema = z.object({
   id: z.string().optional(),
@@ -154,6 +179,7 @@ export type ActionNode = z.infer<typeof actionNode>;
 export type IfNode = z.infer<typeof ifNode>;
 export type SwitchNode = z.infer<typeof switchNode>;
 export type MergeNode = z.infer<typeof mergeNode>;
+export type ForEachNode = z.infer<typeof forEachNode>;
 
 export type Issue = { nodeId: string | null; path: string; message: string };
 
@@ -471,6 +497,7 @@ export async function evaluateSwitch(node: SwitchNode, scope: Scope): Promise<st
 export function outputHandles(node: GraphNode): string[] {
   if (node.type === "if") return ["true", "false"];
   if (node.type === "switch") return [...node.data.cases.map((c) => c.id), ...(node.data.fallback ? ["default"] : [])];
+  if (node.type === "for_each") return ["each"];
   return ["out"];
 }
 
@@ -478,7 +505,73 @@ function expressionsOf(node: GraphNode): unknown[] {
   if (node.type === "action") return Object.values(node.data.inputs).filter((i) => i.mode === "expr").map((i) => i.value);
   if (node.type === "if") return node.data.conditions.flatMap((c) => [c.left, c.right]);
   if (node.type === "switch") return [node.data.value, ...node.data.cases.map((c) => c.right)];
+  if (node.type === "for_each") return [node.data.items];
   return [];
+}
+
+// ---------------------------------------------------------------------------
+// For each loops
+// ---------------------------------------------------------------------------
+
+const isGather = (node: GraphNode | undefined): boolean => node?.type === "merge" && node.data.mode === "gather";
+
+/**
+ * The loop of every For each: each node reached from its `each` output, up to (not including) a Merge in `gather`
+ * mode, mapped to the id of the For each. These nodes run once per item. Without a gather the loop runs to the end.
+ */
+export function loopOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, string> {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const loop = new Map<string, string>();
+  for (const start of graph.edges) {
+    if (start.sourceHandle !== "each" || byId.get(start.source)?.type !== "for_each") continue;
+    const walk = [start.target];
+    while (walk.length) {
+      const id = walk.shift() as string;
+      if (loop.has(id) || isGather(byId.get(id)) || !byId.has(id)) continue;
+      loop.set(id, start.source);
+      for (const edge of graph.edges) if (edge.source === id) walk.push(edge.target);
+    }
+  }
+  return loop;
+}
+
+/**
+ * The graph the run walks outside the loops: the loop nodes are left out, and the edge from a loop into its gather
+ * becomes an edge from the For each. A For each ends there once every item is done.
+ */
+export function outerGraph(graph: Graph): Graph {
+  const loop = loopOf(graph);
+  const edges: GraphEdge[] = [];
+  for (const edge of graph.edges) {
+    if (loop.has(edge.target) || edge.sourceHandle === "each") continue;
+    const forEach = loop.get(edge.source);
+    if (forEach) edges.push({ ...edge, source: forEach, sourceHandle: "out" });
+    else edges.push(edge);
+  }
+  return { ...graph, nodes: graph.nodes.filter((node) => !loop.has(node.id)), edges };
+}
+
+/** The graph one item walks: the For each (already ended, like a trigger) and the nodes of its loop. */
+export function loopGraph(graph: Graph, forEachId: string): Graph {
+  const loop = loopOf(graph);
+  const inLoop = (id: string) => loop.get(id) === forEachId;
+  return {
+    ...graph,
+    nodes: graph.nodes.filter((node) => node.id === forEachId || inLoop(node.id)),
+    edges: graph.edges.filter((edge) => inLoop(edge.target) && (inLoop(edge.source) || edge.source === forEachId)),
+  };
+}
+
+/** The state an item starts from: its For each has ended. */
+export function itemStartState(forEachId: string): RunState {
+  const state = emptyState();
+  state.status.set(forEachId, "succeeded");
+  return state;
+}
+
+/** Output of a `gather` Merge. `results` and `errors` are in item order; `results[i]` is null when item `i` did not get there. */
+export function gatherOutput(results: unknown[], errors: { index: number; item: unknown; node: string; error: StoredError }[]) {
+  return { results, errors, count: results.length };
 }
 
 /** Everything wrong with a graph, in the order found. Empty means it is valid. Same result in app and runner. */
@@ -519,13 +612,26 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
   const triggers = graph.nodes.filter((node) => node.type === "trigger");
   if (triggers.length === 0) add(null, "nodes", "The workflow needs a trigger.");
 
+  const loop = loopOf(graph);
   for (const node of graph.nodes) {
     if (node.type === "action" && node.data.disabled) {
       add(node.id, "nodes", `Node "${node.id}" is disabled: enable it or remove it before publishing.`);
     }
-    if (node.type === "merge") {
-      if ((incoming.get(node.id) ?? []).length < 2) add(node.id, "nodes", `Merge "${node.id}" needs at least two incoming edges.`);
+    const ins = incoming.get(node.id) ?? [];
+    if (node.type === "merge" && node.data.mode !== "gather") {
+      if (ins.length < 2) add(node.id, "nodes", `Merge "${node.id}" needs at least two incoming edges.`);
       if (node.data.mode === "first") add(node.id, "nodes", `Merge "${node.id}": "first to finish" is not supported yet.`);
+    }
+    if (node.type === "merge" && node.data.mode === "gather") {
+      const from = ins[0] && (loop.get(ins[0].source) ?? (ins[0].sourceHandle === "each" ? ins[0].source : undefined));
+      if (ins.length !== 1 || !from) add(node.id, "nodes", `Merge "${node.id}" gathers items: it needs exactly one incoming edge, from a node of a For each loop.`);
+    }
+    if (node.type === "for_each" && loop.has(node.id)) {
+      add(node.id, "nodes", `For each "${node.id}" is inside the loop of "${loop.get(node.id)}": a For each inside a For each is not supported yet.`);
+    }
+    const forEach = loop.get(node.id);
+    if (forEach && ins.some((edge) => loop.get(edge.source) !== forEach && !(edge.source === forEach && edge.sourceHandle === "each"))) {
+      add(node.id, "edges", `Node "${node.id}" runs once per item of "${forEach}": it can only get edges from nodes of that loop.`);
     }
   }
 
@@ -581,6 +687,9 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
           const ref = path.root === "nodes" ? (path.segments[0] as string) : null;
           if (ref !== null && !byId.has(ref)) add(node.id, "data", `"{{ ${source.trim()} }}" refers to unknown node "${ref}".`);
           else if (ref !== null && !before.has(ref)) add(node.id, "data", `"${ref}" does not come before "${node.id}", so "{{ ${source.trim()} }}" cannot be used.`);
+          else if (ref !== null && (loop.has(ref) || byId.get(ref)?.type === "for_each") && (loop.get(ref) ?? ref) !== loop.get(node.id)) {
+            add(node.id, "data", `"${ref}" runs once per item: read its results from the Merge that gathers them, not with "{{ ${source.trim()} }}".`);
+          }
         }
       } catch (error) {
         if (!(error instanceof ExpressionError)) throw error;

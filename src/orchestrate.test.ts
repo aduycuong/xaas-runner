@@ -19,23 +19,38 @@ function planOf(raw: unknown): Extract<RunPlan, { ok: true }> {
   return { ok: true, graph: graph as Graph, nodes, info: { workspaceId: "w", workflowId: "f", no: 1, test: false } };
 }
 
-/** Fake steps: records their names, and lets a test decide which actions fail. */
-function harness(options: { fail?: string[] } = {}) {
+/**
+ * Fake steps: records their names, and lets a test decide which actions fail. Inside a For each loop an action is named
+ * `<id>#<item>`; `failItems` fail only that item (the loop goes on), `fail` fails the run.
+ */
+function harness(options: { fail?: string[]; failItems?: string[]; items?: number } = {}) {
   const log: string[] = [];
   const finished: { status: string; skips: string[] }[] = [];
+  const itemSkips: string[] = [];
   const deps: Deps = {
     async step(name, fn) {
       log.push(name);
       return fn();
     },
-    async executeAction(id): Promise<StepResult> {
-      if (options.fail?.includes(id)) return { ends: [{ id, status: "failed" }], finished: true, failed: { code: "X", message: "boom" } };
+    async executeAction(id, stepOptions): Promise<StepResult> {
+      const key = stepOptions.at ? `${id}#${stepOptions.at.iteration}` : id;
+      if (options.fail?.includes(key)) return { ends: [{ id, status: "failed" }], finished: true, failed: { code: "X", message: "boom" } };
+      if (options.failItems?.includes(key)) return { ends: [{ id, status: "failed" }], finished: false };
       return { ends: [{ id, status: "succeeded" }], finished: false };
     },
-    async runBuiltIns(wire, skips) {
-      // The graph is not available here, so tests give built-in decisions through `decide`.
-      void skips;
+    async runBuiltIns(wire, skips, at) {
+      // Item flows only record skipped nodes here; the graph is not available, so tests give other decisions through `decide`.
+      if (at) {
+        itemSkips.push(...skips.map((id) => `${id}#${at.iteration}`));
+        return { ends: [], finished: false };
+      }
       return decide ? decide(wire) : { ends: [], finished: false };
+    },
+    async startForEach() {
+      return { kind: "items", count: options.items ?? 0 };
+    },
+    async endForEach(id) {
+      return { ends: [{ id, status: options.failItems?.length ? "warning" : "succeeded" }], finished: false };
     },
     async finish(status, skips) {
       finished.push({ status, skips });
@@ -58,7 +73,7 @@ function harness(options: { fail?: string[] } = {}) {
     },
   };
   let decide: ((wire: Parameters<Deps["runBuiltIns"]>[0]) => StepResult | Promise<StepResult>) | null = null;
-  return { log, finished, deps, setDecide: (fn: typeof decide) => (decide = fn) };
+  return { log, finished, itemSkips, deps, setDecide: (fn: typeof decide) => (decide = fn) };
 }
 
 test("orchestrate: a chain is one step per node, then finish", async () => {
@@ -195,4 +210,73 @@ test("orchestrate: an async node runs alongside a sync node of the same wave, an
   assert.deepEqual(h.log.filter((name) => name.endsWith(":a:1") || name.endsWith(":a:2")), ["node:a:1", "backoff:a:1", "node:a:2", "wait:a:2", "done:a:2"]);
   assert.equal(h.log.at(-2), "node:c");
   assert.deepEqual(skipsSeen.slice(1), [[]]);
+});
+
+// ---------------------------------------------------------------------------
+// For each
+// ---------------------------------------------------------------------------
+
+/** trigger → list → each (concurrency 2) → fetch → diff → gather → alert */
+const looping = () =>
+  planOf({
+    nodes: [
+      trigger, action("list"),
+      { id: "each", type: "for_each", data: { items: "{{ nodes.list.output.rows }}", concurrency: 2, onItemError: "continue" } },
+      action("fetch"), action("diff"),
+      { id: "gather", type: "merge", data: { mode: "gather" } },
+      action("alert"),
+    ],
+    edges: [edge("t", "list"), edge("list", "each"), edge("each", "fetch", "each"), edge("fetch", "diff"), edge("diff", "gather"), edge("gather", "alert")],
+  });
+
+test("for each: items run in batches of `concurrency`, each item's steps carry its index, then the gather and the rest", async () => {
+  const h = harness({ items: 3 });
+  h.setDecide((wire) => ({ ends: fromWire(wire).status.get("each") ? [{ id: "gather", status: "succeeded" }] : [], finished: false }));
+  await orchestrate(looping(), h.deps);
+  assert.deepEqual(h.log, [
+    "node:list",
+    "each:each",
+    "node:fetch#0", "node:fetch#1", "node:diff#0", "node:diff#1",
+    "node:fetch#2", "node:diff#2",
+    "each-end:each",
+    "flow:0",
+    "node:alert",
+    "finish",
+  ]);
+  assert.equal(h.finished[0].status, "succeeded");
+});
+
+test("for each: a failed item stops there and the others go on (onItemError: continue)", async () => {
+  const h = harness({ items: 2, failItems: ["fetch#1"] });
+  h.setDecide(() => ({ ends: [{ id: "gather", status: "succeeded" }], finished: false }));
+  await orchestrate(looping(), h.deps);
+  assert.ok(!h.log.includes("node:diff#1"), "diff does not run for the failed item");
+  assert.deepEqual(h.itemSkips, ["diff#1"]);
+  assert.ok(h.log.includes("flow:each#1:0"), "a flow step of the item records the skipped node");
+  assert.ok(h.log.includes("each-end:each") && h.log.includes("node:alert"));
+});
+
+test("for each: a failure that ends the run stops the loop (onItemError: stop)", async () => {
+  const h = harness({ items: 4, fail: ["fetch#1"] });
+  await orchestrate(looping(), h.deps);
+  assert.ok(!h.log.includes("node:fetch#2"), "the next batch does not start");
+  assert.ok(!h.log.includes("each-end:each") && !h.log.includes("finish"));
+});
+
+test("for each: no items goes straight to each-end", async () => {
+  const h = harness({ items: 0 });
+  h.setDecide(() => ({ ends: [{ id: "gather", status: "succeeded" }], finished: false }));
+  await orchestrate(looping(), h.deps);
+  assert.deepEqual(h.log.slice(0, 3), ["node:list", "each:each", "each-end:each"]);
+});
+
+test("for each: an item runs a built-in in a flow step named for the item; a graph without loops keeps its step names", async () => {
+  const plan = planOf({
+    nodes: [trigger, { id: "each", type: "for_each", data: { items: [1, 2] } }, { id: "check", type: "if", data: { conditions: [{ left: "{{ nodes.each.output.item }}", op: "equals", right: 1 }] } }, action("a")],
+    edges: [edge("t", "each"), edge("each", "check", "each"), edge("check", "a", "true")],
+  });
+  const h = harness({ items: 2 });
+  const deps: Deps = { ...h.deps, runBuiltIns: async (_wire, _skips, at) => ({ ends: at ? [{ id: "check", status: "succeeded", taken: at.iteration === 0 ? "true" : "false" }] : [], finished: false }) };
+  await orchestrate(plan, deps);
+  assert.deepEqual(h.log, ["each:each", "flow:each#0:0", "flow:each#1:0", "node:a#0", "flow:each#1:1", "each-end:each", "finish"]);
 });
