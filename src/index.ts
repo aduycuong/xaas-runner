@@ -3,7 +3,9 @@ import { Hono } from "hono";
 import { connect, databaseUrl } from "./db";
 import {
   completeAsyncAttempt,
+  endForEach,
   executeAction,
+  startForEach,
   failRun,
   finishWithSkips,
   loadRun,
@@ -121,6 +123,10 @@ app.get("/nodes/:script/health", async (c) => {
  * A sync node is one step `node:<id>`. An async node runs attempts: `node:<id>:<n>`, then `wait:<id>:<n>`
  * + `done:<id>:<n>` (callback) or `poll:<id>:<n>:<k>` + `check:<id>:<n>:<k>` (polling), and
  * `backoff:<id>:<n>` before a retry. (v3 was the same without async nodes.)
+ *
+ * A For each (milestone 23) adds `each:<id>`, the steps of its items with the item in the name (`node:<id>#<i>`,
+ * `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) and `each-end:<id>`. A graph without For
+ * each runs exactly the steps it ran before, so this route stays v4.
  */
 app.post("/run/v4", async (c, next) => {
   // The Upstash SDK answers an unsigned call with a 500 and a stack trace; refuse it plainly first.
@@ -156,10 +162,10 @@ app.post("/run/v4", async (c) => {
       };
       const skipped = (ids: string[]) => ids.forEach((id) => events?.nodeEnded(id, "skipped"));
       const ended = (ends: { id: string; status: string }[]) => ends.forEach((end) => events?.nodeEnded(end.id, end.status));
-      /** Realtime updates once an async node's step ended it. */
-      const asyncEnded = (step: AsyncStep): AsyncStep => {
+      /** Realtime updates once an async node's step ended it. Inside a For each loop only the end of the run: `each-end` sets the node's status. */
+      const asyncEnded = (step: AsyncStep, inLoop = false): AsyncStep => {
         if (step.kind !== "ended") return step;
-        ended(step.result.ends);
+        if (!inLoop) ended(step.result.ends);
         if (step.result.failed) endRun("failed");
         else if (step.result.finished && !step.result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
         return step;
@@ -170,16 +176,33 @@ app.post("/run/v4", async (c) => {
         executeAction: async (nodeId, options) => {
           events?.nodeRunning(nodeId);
           nodeStarted();
-          skipped(options.skips);
+          if (!options.at) skipped(options.skips);
           const result = await executeAction(sql, runId, nodeId, callNode, options);
-          ended(result.ends);
+          if (!options.at) ended(result.ends);
           if (result.failed) endRun("failed");
           else if (result.finished && !result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
           return result;
         },
-        runBuiltIns: async (wire, skips) => {
+        runBuiltIns: async (wire, skips, at) => {
+          // Inside a For each loop a node has one realtime status for all its items, set by `each-end`.
+          if (!at) skipped(skips);
+          const result = await runBuiltIns(sql, runId, wire, skips, at);
+          if (!at) ended(result.ends);
+          return result;
+        },
+        startForEach: async (nodeId, skips) => {
+          events?.nodeRunning(nodeId);
+          nodeStarted();
           skipped(skips);
-          const result = await runBuiltIns(sql, runId, wire, skips);
+          const started = await startForEach(sql, runId, nodeId, skips);
+          if (started.kind === "ended") {
+            ended(started.result.ends);
+            if (started.result.failed) endRun("failed");
+          }
+          return started;
+        },
+        endForEach: async (nodeId) => {
+          const result = await endForEach(sql, runId, nodeId);
           ended(result.ends);
           return result;
         },
@@ -197,14 +220,14 @@ app.post("/run/v4", async (c) => {
           if (attempt === 1) {
             events?.nodeRunning(nodeId);
             nodeStarted();
-            skipped(options.skips);
+            if (!options.at) skipped(options.skips);
           }
-          return asyncEnded(await startAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, options));
+          return asyncEnded(await startAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, options), Boolean(options.at));
         },
         completeAsync: async (nodeId, attempt, asyncPlan, timedOut, options) =>
-          asyncEnded(await completeAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options)),
+          asyncEnded(await completeAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options), Boolean(options.at)),
         pollAsync: async (nodeId, attempt, poll, errors, asyncPlan, options) =>
-          asyncEnded(await pollAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options)),
+          asyncEnded(await pollAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options), Boolean(options.at)),
       });
     },
     {

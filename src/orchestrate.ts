@@ -2,17 +2,21 @@
 // without either. Upstash runs this body again from the top for every step, so everything here
 // must give the same answer each time: no clock, no database, only what the steps returned.
 
-import { planNext, startState, type Graph, type NodeStatus, type StoredError } from "./graph";
-import { ASYNC_STEP, toWire, type AsyncPlan, type AsyncStep, type NodeEnd, type PlanNode, type RunPlan, type StepResult, type WireState } from "./engine";
+import { itemStartState, loopGraph, outerGraph, planNext, startState, type Graph, type NodeStatus, type RunState, type StoredError } from "./graph";
+import { ASYNC_STEP, toWire, type At, type AsyncPlan, type AsyncStep, type ForEachStart, type NodeEnd, type PlanNode, type RunPlan, type StepResult, type WireState } from "./engine";
 import { nextPollWait } from "./limits";
 
-export type StepOptions = { wire: WireState; solo: boolean; skips: string[] };
+export type StepOptions = { wire: WireState; solo: boolean; skips: string[]; at?: At };
 
 export type Deps = {
   /** `context.run` of Upstash: runs `fn` once and remembers its result under `name`. */
   step<T>(name: string, fn: () => Promise<T>, settings?: PlanNode): Promise<T>;
   executeAction(nodeId: string, options: StepOptions): Promise<StepResult>;
-  runBuiltIns(wire: WireState, skips: string[]): Promise<StepResult>;
+  runBuiltIns(wire: WireState, skips: string[], at?: At): Promise<StepResult>;
+  /** `each:<id>`: resolves the items of a For each. */
+  startForEach(nodeId: string, skips: string[]): Promise<ForEachStart>;
+  /** `each-end:<id>`: ends a For each once every item is done. */
+  endForEach(nodeId: string): Promise<StepResult>;
   finish(status: "succeeded" | "failed", skips: string[], error?: StoredError): Promise<void>;
   /** `context.sleep` of Upstash: no Worker runs while it waits. */
   sleep(name: string, ms: number): Promise<void>;
@@ -30,22 +34,24 @@ export type Deps = {
  * A failure that may be retried sleeps (`backoff:<id>:<n>`) before the next attempt.
  */
 async function runAsyncNode(deps: Deps, id: string, plan: AsyncPlan, first: StepOptions): Promise<StepResult> {
+  // Inside a For each loop every step name carries the item: `node:<id>#<i>:<n>`.
+  const name = first.at ? `${id}#${first.at.iteration}` : id;
   for (let attempt = 1; ; attempt++) {
     // Skipped nodes are recorded by the first step only.
     const options = attempt === 1 ? first : { ...first, skips: [] };
-    let result: AsyncStep = await deps.step(`node:${id}:${attempt}`, () => deps.startAsync(id, attempt, plan, options), ASYNC_STEP);
+    let result: AsyncStep = await deps.step(`node:${name}:${attempt}`, () => deps.startAsync(id, attempt, plan, options), ASYNC_STEP);
     if (result.kind === "accepted") {
       if (plan.completion === "callback") {
-        const event = await deps.waitForEvent(`wait:${id}:${attempt}`, `callback-${result.nodeRunId}-${attempt}`, plan.maxWaitMs);
-        result = await deps.step(`done:${id}:${attempt}`, () => deps.completeAsync(id, attempt, plan, event.timeout, options), ASYNC_STEP);
+        const event = await deps.waitForEvent(`wait:${name}:${attempt}`, `callback-${result.nodeRunId}-${attempt}`, plan.maxWaitMs);
+        result = await deps.step(`done:${name}:${attempt}`, () => deps.completeAsync(id, attempt, plan, event.timeout, options), ASYNC_STEP);
       } else {
         const poll = plan.poll ?? { intervalMs: 5_000, maxIntervalMs: 60_000, maxPolls: 200 };
         let wait = poll.intervalMs;
         let errors = 0;
         for (let k = 1; ; k++) {
-          await deps.sleep(`poll:${id}:${attempt}:${k}`, wait);
+          await deps.sleep(`poll:${name}:${attempt}:${k}`, wait);
           const pollErrors = errors;
-          result = await deps.step(`check:${id}:${attempt}:${k}`, () => deps.pollAsync(id, attempt, k, pollErrors, plan, options), ASYNC_STEP);
+          result = await deps.step(`check:${name}:${attempt}:${k}`, () => deps.pollAsync(id, attempt, k, pollErrors, plan, options), ASYNC_STEP);
           if (result.kind !== "running") break;
           errors = result.errors;
           wait = nextPollWait(wait, poll.maxIntervalMs, result.retryAfterMs);
@@ -54,40 +60,107 @@ async function runAsyncNode(deps: Deps, id: string, plan: AsyncPlan, first: Step
     }
     if (result.kind === "ended") return result.result;
     if (result.kind === "retry") {
-      await deps.sleep(`backoff:${id}:${attempt}`, result.delayMs);
+      await deps.sleep(`backoff:${name}:${attempt}`, result.delayMs);
       continue;
     }
     throw new Error(`Unexpected step result "${result.kind}" for async node "${id}".`);
   }
 }
 
-function apply(state: ReturnType<typeof startState>, ends: NodeEnd[]) {
+function apply(state: RunState, ends: NodeEnd[]) {
   for (const end of ends) {
     state.status.set(end.id, end.status as NodeStatus);
     if (end.taken !== undefined) state.taken.set(end.id, end.taken);
   }
 }
 
+type RunPlanOk = Extract<RunPlan, { ok: true }>;
+
+/** One action node of a wave: a `node:<id>` step, or the steps of an async node. */
+function runAction(deps: Deps, plan: RunPlanOk, id: string, options: StepOptions): Promise<StepResult> {
+  const asyncPlan = plan.nodes[id]?.async;
+  if (asyncPlan) return runAsyncNode(deps, id, asyncPlan, options);
+  const name = options.at ? `node:${id}#${options.at.iteration}` : `node:${id}`;
+  return deps.step(name, () => deps.executeAction(id, options), plan.nodes[id]);
+}
+
+/**
+ * One item of a For each: the waves of its loop, with steps named for the item (`node:<id>#<i>`,
+ * `flow:<forEach>#<i>:<n>`). Ends when nothing more is ready for the item, or when a step ended the run.
+ */
+async function runItem(deps: Deps, plan: RunPlanOk, inner: Graph, forEachId: string, iteration: number): Promise<StepResult> {
+  const at: At = { forEachId, iteration };
+  const byId = new Map(inner.nodes.map((node) => [node.id, node]));
+  const state = itemStartState(forEachId);
+  let pendingSkips: string[] = [];
+  let flows = 0;
+  for (;;) {
+    const next = planNext(inner, state);
+    pendingSkips.push(...next.skipped);
+    const builtIns = next.ready.filter((id) => byId.get(id)?.type !== "action");
+    // Built-ins, and the skipped nodes left at the end of the item, are recorded by a flow step.
+    if (builtIns.length || (next.ready.length === 0 && pendingSkips.length)) {
+      const skips = pendingSkips;
+      pendingSkips = [];
+      const result = await deps.step(`flow:${forEachId}#${iteration}:${flows++}`, () => deps.runBuiltIns(toWire(state), skips, at));
+      apply(state, result.ends);
+      if (result.finished) return result;
+      continue;
+    }
+    if (next.ready.length === 0) return { ends: [], finished: false };
+    const wire = toWire(state);
+    const skips = pendingSkips;
+    pendingSkips = [];
+    const results = await Promise.all(next.ready.map((id, index) => runAction(deps, plan, id, { wire, solo: false, skips: index === 0 ? skips : [], at })));
+    for (const result of results) {
+      apply(state, result.ends);
+      if (result.finished || result.failed) return { ends: [], finished: true, failed: result.failed };
+    }
+  }
+}
+
+/**
+ * A For each: `each:<id>` resolves its items, then the items run `concurrency` at a time, batch after batch (so Upstash
+ * replays the same steps), and `each-end:<id>` ends it.
+ */
+async function runForEach(deps: Deps, plan: RunPlanOk, id: string, skips: string[]): Promise<StepResult> {
+  const node = plan.graph.nodes.find((candidate) => candidate.id === id);
+  if (node?.type !== "for_each") throw new Error(`Node "${id}" is not a For each.`);
+  const started = await deps.step(`each:${id}`, () => deps.startForEach(id, skips));
+  if (started.kind === "ended") return started.result;
+  const inner = loopGraph(plan.graph, id);
+  const size = node.data.concurrency;
+  for (let first = 0; first < started.count; first += size) {
+    const batch = Array.from({ length: Math.min(size, started.count - first) }, (_, k) => first + k);
+    const results = await Promise.all(batch.map((iteration) => runItem(deps, plan, inner, id, iteration)));
+    const stop = results.find((result) => result.finished || result.failed);
+    if (stop) return { ends: [], finished: true, failed: stop.failed };
+  }
+  return deps.step(`each-end:${id}`, () => deps.endForEach(id));
+}
+
 /** Walks the graph wave by wave. Returns the names of the steps it ran (handy in tests). */
-export async function orchestrate(plan: Extract<RunPlan, { ok: true }> | { ok: false; error: StoredError }, deps: Deps): Promise<void> {
+export async function orchestrate(plan: RunPlanOk | { ok: false; error: StoredError }, deps: Deps): Promise<void> {
   if (!plan.ok) {
     await deps.step("finish", () => deps.finish("failed", [], plan.error));
     return;
   }
 
-  const graph: Graph = plan.graph;
+  // Outside loops the run walks the outer graph: a For each stands for its whole loop.
+  const graph: Graph = outerGraph(plan.graph);
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const state = startState(graph);
   let pendingSkips: string[] = [];
   let flows = 0;
   let finished = false;
   let failed: StoredError | undefined;
+  const runsItself = (id: string) => byId.get(id)?.type === "action" || byId.get(id)?.type === "for_each";
 
   while (!finished) {
     const next = planNext(graph, state);
     pendingSkips.push(...next.skipped);
 
-    const builtIns = next.ready.filter((id) => byId.get(id)?.type !== "action");
+    const builtIns = next.ready.filter((id) => !runsItself(id));
     if (builtIns.length) {
       const skips = pendingSkips;
       pendingSkips = [];
@@ -106,10 +179,9 @@ export async function orchestrate(plan: Extract<RunPlan, { ok: true }> | { ok: f
     pendingSkips = [];
     const results = await Promise.all(
       actions.map((id, index) => {
-        const options = { wire, solo, skips: index === 0 ? skips : [] };
-        const asyncPlan = plan.nodes[id]?.async;
-        if (asyncPlan) return runAsyncNode(deps, id, asyncPlan, options);
-        return deps.step(`node:${id}`, () => deps.executeAction(id, options), plan.nodes[id]);
+        const mine = index === 0 ? skips : [];
+        if (byId.get(id)?.type === "for_each") return runForEach(deps, plan, id, mine);
+        return runAction(deps, plan, id, { wire, solo, skips: mine });
       }),
     );
     for (const result of results) {
