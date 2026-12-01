@@ -10,6 +10,7 @@ QSTASH_NEXT_SIGNING_KEY=
 # UPSTASH_WORKFLOW_URL=https://dev.example.com
 # Bearer token of GET /nodes/<worker name>/health; the deploy script sends it (RUNNER_ADMIN_TOKEN in the app).
 RUNNER_ADMIN_TOKEN=
-# Async nodes: signs callback URLs (same value as the ingress), and derives the run tokens of async attempts.
+# Async nodes: signs callback URLs (same value as the ingress).
 CALLBACK_SIGNING_KEY=
+# Signs the run tokens nodes show to xaas-resource-broker: the same value as the broker's.
 RESOURCE_TOKEN_SECRET=

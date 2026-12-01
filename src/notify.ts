@@ -1,4 +1,5 @@
 import { Client } from "@upstash/qstash";
+import { Client as WorkflowClient } from "@upstash/workflow";
 
 type NotifyEnv = { QSTASH_TOKEN?: string; QSTASH_URL?: string; INGRESS_URL?: string };
 
@@ -49,5 +50,18 @@ export async function publishRunFinished(env: NotifyEnv, runId: string): Promise
     });
   } catch (error) {
     console.warn("[notify] could not announce the end of a run", error instanceof Error ? error.message : error);
+  }
+}
+
+/**
+ * Wakes the node runs waiting on a cache key (`waitForEvent` on `eventId`): the node run that held the claim stored its
+ * output. Best effort: a waiting node run also looks again on its own (CACHE_WAIT_MAX_MS).
+ */
+export async function notifyCacheWaiters(env: NotifyEnv, eventId: string): Promise<void> {
+  if (!env.QSTASH_TOKEN) return;
+  try {
+    await new WorkflowClient({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined }).notify({ eventId });
+  } catch (error) {
+    console.warn("[notify] could not wake the node runs waiting on a cache key", error instanceof Error ? error.message : error);
   }
 }

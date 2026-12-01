@@ -64,7 +64,7 @@ npx wrangler secret put RUNNER_ADMIN_TOKEN
 | `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` | Upstash console, mục QStash |
 | `RUNNER_ADMIN_TOKEN` | Tự sinh một chuỗi ngẫu nhiên dài; đặt cùng giá trị vào `.env` của app |
 | `CALLBACK_SIGNING_KEY` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với ingress (runner ký `callback_url` của node Async, ingress kiểm) |
-| `RESOURCE_TOKEN_SECRET` | Tự sinh một chuỗi ngẫu nhiên dài, chỉ runner dùng: suy ra token run của attempt Async (mỗi lần runner gọi lại node trong cùng attempt) |
+| `RESOURCE_TOKEN_SECRET` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với `xaas-resource-broker`: runner ký token run cho mỗi lần gọi node, broker kiểm. Thiếu thì mọi action node fail |
 | `QSTASH_URL` (tùy chọn) | Chỉ khi QStash của bạn không ở endpoint mặc định (theo vùng); đặt bằng `wrangler secret put` như trên |
 
 Không đặt `UPSTASH_WORKFLOW_URL` trên Cloudflare: biến đó chỉ dùng ở local khi chạy qua tunnel.

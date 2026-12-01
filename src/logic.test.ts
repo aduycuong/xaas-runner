@@ -68,7 +68,6 @@ test("binding name and retry delay", () => {
 
 import { judgeCallbackBody, judgePollOutcome, retryDelayMs } from "./logic";
 import { nextPollWait } from "./limits";
-import { derivedResourceToken } from "./resource-token";
 
 test("judgeCallbackBody: output, a reported error (final unless retryable), or neither", () => {
   assert.deepEqual(judgeCallbackBody({ output: { a: 1 } }), { ok: true, output: { a: 1 }, httpStatus: null });
@@ -107,10 +106,3 @@ test("nextPollWait grows ×1.5 up to the ceiling, or follows retry_after_ms with
   assert.equal(nextPollWait(1000, 60_000, 45_000), 45_000);
 });
 
-test("derivedResourceToken is the same for one attempt and differs between attempts", async () => {
-  const a = await derivedResourceToken("secret", "attempt-1");
-  assert.deepEqual(await derivedResourceToken("secret", "attempt-1"), a);
-  assert.notEqual((await derivedResourceToken("secret", "attempt-2")).token, a.token);
-  assert.notEqual((await derivedResourceToken("other", "attempt-1")).token, a.token);
-  assert.match(a.token, /^xrb_/);
-});

@@ -15,6 +15,8 @@ export const POLL_ERRORS_IN_A_ROW = 3;
 
 /** Time the node has to answer `POST /cache-key` (at most its own timeout). */
 export const CACHE_KEY_TIMEOUT_MS = 10_000;
+/** Longest a node run waiting on another one's cache claim waits before it asks again (a lost wake-up costs at most this). */
+export const CACHE_WAIT_MAX_MS = 60_000;
 /** `cacheTtl` that keeps a cached output forever: no age limit on reading, `expires_at = 'infinity'`. */
 export const CACHE_FOREVER = -1;
 /** A cache TTL longer than this is cut to it when the entry is stored (`expires_at` must stay a valid time). */
