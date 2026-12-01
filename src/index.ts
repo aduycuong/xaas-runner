@@ -12,13 +12,15 @@ import {
   pollAsyncAttempt,
   runBuiltIns,
   startAsyncAttempt,
+  isCacheWait,
+  type ActionEnv,
   type AsyncEnv,
   type AsyncStep,
   type CallNode,
 } from "./engine";
 import { emitEvent, RUNNER_NODES } from "./emit-event";
 import { bindingName } from "./logic";
-import { publishRunFinished, publishRunNode } from "./notify";
+import { notifyCacheWaiters, publishRunFinished, publishRunNode } from "./notify";
 import { orchestrate } from "./orchestrate";
 import { createRealtime, runEvents, type RtdbEnv } from "./rtdb";
 import { createTiming } from "./timing";
@@ -35,16 +37,20 @@ type Bindings = WorkflowBindings & RtdbEnv & {
   RUNNER_ADMIN_TOKEN?: string;
   /** Signs the callback URLs of async nodes; the same value as the ingress (which checks them). */
   CALLBACK_SIGNING_KEY?: string;
-  /** Derives the run tokens of async attempts (engine.ts, derivedResourceToken). Runner only. */
+  /** Signs the run tokens nodes show to xaas-resource-broker (resource-token.ts): the same value as the broker's. */
   RESOURCE_TOKEN_SECRET?: string;
 };
 
-/** What async nodes need; a run that reaches one without it fails with a clear message. */
-function asyncEnv(env: Bindings): AsyncEnv {
-  if (!env.INGRESS_URL || !env.CALLBACK_SIGNING_KEY || !env.RESOURCE_TOKEN_SECRET) {
-    throw new Error("Async nodes need INGRESS_URL, CALLBACK_SIGNING_KEY and RESOURCE_TOKEN_SECRET on the runner.");
-  }
-  return { ingressUrl: env.INGRESS_URL, callbackSigningKey: env.CALLBACK_SIGNING_KEY, resourceTokenSecret: env.RESOURCE_TOKEN_SECRET };
+/** What every action node needs; a run that reaches one without it fails with a clear message. */
+function actionEnv(env: Bindings, waitUntil: (promise: Promise<unknown>) => void): ActionEnv {
+  if (!env.RESOURCE_TOKEN_SECRET) throw new Error("Action nodes need RESOURCE_TOKEN_SECRET on the runner.");
+  return { resourceTokenSecret: env.RESOURCE_TOKEN_SECRET, notifyCache: (eventId) => waitUntil(notifyCacheWaiters(env, eventId)) };
+}
+
+/** What async nodes need on top. */
+function asyncEnv(env: Bindings, waitUntil: (promise: Promise<unknown>) => void): AsyncEnv {
+  if (!env.INGRESS_URL || !env.CALLBACK_SIGNING_KEY) throw new Error("Async nodes need INGRESS_URL and CALLBACK_SIGNING_KEY on the runner.");
+  return { ...actionEnv(env, waitUntil), ingressUrl: env.INGRESS_URL, callbackSigningKey: env.CALLBACK_SIGNING_KEY };
 }
 
 type NodeFetcher = { fetch: (input: string, init?: RequestInit) => Promise<Response> };
@@ -124,6 +130,10 @@ app.get("/nodes/:script/health", async (c) => {
  * + `done:<id>:<n>` (callback) or `poll:<id>:<n>:<k>` + `check:<id>:<n>:<k>` (polling), and
  * `backoff:<id>:<n>` before a retry. (v3 was the same without async nodes.)
  *
+ * A cached node whose attempt 1 finds its key claimed by another node run waits for it: `cachewait:<id>:<k>` and
+ * `cache:<id>:<k>` (async: `cachewait:<id>:1:<k>`, `cache:<id>:1:<k>`) until the node ends. These steps follow only a
+ * step result that did not exist before (`cacheWait`), so runs in flight replay the same steps and this route stays v4.
+ *
  * A For each (milestone 23) adds `each:<id>`, the steps of its items with the item in the name (`node:<id>#<i>`,
  * `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) and `each-end:<id>`. A graph without For
  * each runs exactly the steps it ran before, so this route stays v4.
@@ -140,6 +150,7 @@ app.post("/run/v4", async (c) => {
   const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>));
   // Realtime writes happen in the background; they never slow a step or fail it.
   const rt = createRealtime(c.env, (promise) => c.executionCtx.waitUntil(promise));
+  const waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
 
   const handler = serve<{ runId: string }, Bindings>(
     async (context) => {
@@ -177,7 +188,9 @@ app.post("/run/v4", async (c) => {
           events?.nodeRunning(nodeId);
           nodeStarted();
           if (!options.at) skipped(options.skips);
-          const result = await executeAction(sql, runId, nodeId, callNode, options);
+          const result = await executeAction(sql, actionEnv(c.env, waitUntil), runId, nodeId, callNode, options);
+          // Attempt 1 waits for another node run with the same cache key: nothing ended yet.
+          if (isCacheWait(result)) return result;
           if (!options.at) ended(result.ends);
           if (result.failed) endRun("failed");
           else if (result.finished && !result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
@@ -222,12 +235,12 @@ app.post("/run/v4", async (c) => {
             nodeStarted();
             if (!options.at) skipped(options.skips);
           }
-          return asyncEnded(await startAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, options), Boolean(options.at));
+          return asyncEnded(await startAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, options), Boolean(options.at));
         },
         completeAsync: async (nodeId, attempt, asyncPlan, timedOut, options) =>
-          asyncEnded(await completeAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options), Boolean(options.at)),
+          asyncEnded(await completeAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options), Boolean(options.at)),
         pollAsync: async (nodeId, attempt, poll, errors, asyncPlan, options) =>
-          asyncEnded(await pollAsyncAttempt(sql, asyncEnv(c.env), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options), Boolean(options.at)),
+          asyncEnded(await pollAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options), Boolean(options.at)),
       });
     },
     {

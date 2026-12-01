@@ -280,3 +280,62 @@ test("for each: an item runs a built-in in a flow step named for the item; a gra
   await orchestrate(plan, deps);
   assert.deepEqual(h.log, ["each:each", "flow:each#0:0", "flow:each#1:0", "node:a#0", "flow:each#1:1", "each-end:each", "finish"]);
 });
+
+// ---------------------------------------------------------------------------
+// Cache claims
+// ---------------------------------------------------------------------------
+
+test("cache: a sync node waiting on another node run's claim waits for the event, then its step runs again without skips", async () => {
+  const h = harness();
+  const waits: [string, string, number][] = [];
+  const calls: string[][] = [];
+  h.deps.waitForEvent = async (name, eventId, timeoutMs) => {
+    h.log.push(name);
+    waits.push([name, eventId, timeoutMs]);
+    return { timeout: true };
+  };
+  h.deps.executeAction = async (id, options) => {
+    calls.push(options.skips);
+    return calls.length < 3 ? { cacheWait: { eventId: "cache-abc", waitMs: 60_000 } } : ok(id);
+  };
+  await orchestrate(planOf({ nodes: [trigger, action("a"), action("b")], edges: [edge("t", "a"), edge("a", "b")] }), h.deps);
+  assert.deepEqual(h.log, ["node:a", "cachewait:a:1", "cache:a:1", "cachewait:a:2", "cache:a:2", "node:b", "finish"]);
+  assert.deepEqual(waits[0], ["cachewait:a:1", "cache-abc", 60_000]);
+  assert.deepEqual(calls.slice(1), [[], [], []]);
+});
+
+test("cache: inside a For each the wait steps carry the item", async () => {
+  const plan = planOf({ nodes: [trigger, { id: "each", type: "for_each", data: { items: [1] } }, action("a")], edges: [edge("t", "each"), edge("each", "a", "each")] });
+  const h = harness({ items: 1 });
+  let first = true;
+  h.deps.executeAction = async (id) => {
+    if (first) {
+      first = false;
+      return { cacheWait: { eventId: "cache-abc", waitMs: 5_000 } };
+    }
+    return ok(id);
+  };
+  await orchestrate(plan, h.deps);
+  assert.deepEqual(h.log, ["each:each", "node:a#0", "cachewait:a#0:1", "cache:a#0:1", "each-end:each", "finish"]);
+});
+
+test("cache: an async node waits in attempt 1, then sends the job and waits for its callback as usual", async () => {
+  const h = harness();
+  const starts: [number, string[]][] = [];
+  h.deps.startAsync = async (_id, attempt, _plan, options) => {
+    starts.push([attempt, options.skips]);
+    return starts.length === 1 ? { kind: "cache-wait", eventId: "cache-abc", waitMs: 30_000 } : { kind: "accepted", nodeRunId: "nr1" };
+  };
+  h.deps.completeAsync = async (id) => ({ kind: "ended", result: ok(id) });
+  await orchestrate(asyncPlanOf({ nodes: [trigger, action("a")], edges: [edge("t", "a")] }, { a: callbackPlan }), h.deps);
+  assert.deepEqual(h.log, ["node:a:1", "cachewait:a:1:1", "cache:a:1:1", "wait:a:1", "done:a:1", "finish"]);
+  assert.deepEqual(starts.map(([attempt]) => attempt), [1, 1]);
+});
+
+test("cache: a waiting async node can end from the cache without sending a job", async () => {
+  const h = harness();
+  let calls = 0;
+  h.deps.startAsync = async (id) => (++calls === 1 ? { kind: "cache-wait", eventId: "cache-abc", waitMs: 30_000 } : { kind: "ended", result: ok(id) });
+  await orchestrate(asyncPlanOf({ nodes: [trigger, action("a")], edges: [edge("t", "a")] }, { a: callbackPlan }), h.deps);
+  assert.deepEqual(h.log, ["node:a:1", "cachewait:a:1:1", "cache:a:1:1", "finish"]);
+});

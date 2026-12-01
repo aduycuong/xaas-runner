@@ -3,7 +3,7 @@
 // must give the same answer each time: no clock, no database, only what the steps returned.
 
 import { itemStartState, loopGraph, outerGraph, planNext, startState, type Graph, type NodeStatus, type RunState, type StoredError } from "./graph";
-import { ASYNC_STEP, toWire, type At, type AsyncPlan, type AsyncStep, type ForEachStart, type NodeEnd, type PlanNode, type RunPlan, type StepResult, type WireState } from "./engine";
+import { ASYNC_STEP, isCacheWait, toWire, type ActionStep, type At, type AsyncPlan, type AsyncStep, type ForEachStart, type NodeEnd, type PlanNode, type RunPlan, type StepResult, type WireState } from "./engine";
 import { nextPollWait } from "./limits";
 
 export type StepOptions = { wire: WireState; solo: boolean; skips: string[]; at?: At };
@@ -11,7 +11,8 @@ export type StepOptions = { wire: WireState; solo: boolean; skips: string[]; at?
 export type Deps = {
   /** `context.run` of Upstash: runs `fn` once and remembers its result under `name`. */
   step<T>(name: string, fn: () => Promise<T>, settings?: PlanNode): Promise<T>;
-  executeAction(nodeId: string, options: StepOptions): Promise<StepResult>;
+  /** A sync node: its result, or `cacheWait` while attempt 1 waits for another node run with the same cache key. */
+  executeAction(nodeId: string, options: StepOptions): Promise<ActionStep>;
   runBuiltIns(wire: WireState, skips: string[], at?: At): Promise<StepResult>;
   /** `each:<id>`: resolves the items of a For each. */
   startForEach(nodeId: string, skips: string[]): Promise<ForEachStart>;
@@ -40,6 +41,12 @@ async function runAsyncNode(deps: Deps, id: string, plan: AsyncPlan, first: Step
     // Skipped nodes are recorded by the first step only.
     const options = attempt === 1 ? first : { ...first, skips: [] };
     let result: AsyncStep = await deps.step(`node:${name}:${attempt}`, () => deps.startAsync(id, attempt, plan, options), ASYNC_STEP);
+    // Attempt 1 waits while another node run computes the same cache key, then asks again (`cache:<id>:1:<k>`).
+    for (let k = 1; result.kind === "cache-wait"; k++) {
+      await deps.waitForEvent(`cachewait:${name}:${attempt}:${k}`, result.eventId, result.waitMs);
+      const again = { ...options, skips: [] };
+      result = await deps.step(`cache:${name}:${attempt}:${k}`, () => deps.startAsync(id, attempt, plan, again), ASYNC_STEP);
+    }
     if (result.kind === "accepted") {
       if (plan.completion === "callback") {
         const event = await deps.waitForEvent(`wait:${name}:${attempt}`, `callback-${result.nodeRunId}-${attempt}`, plan.maxWaitMs);
@@ -76,12 +83,22 @@ function apply(state: RunState, ends: NodeEnd[]) {
 
 type RunPlanOk = Extract<RunPlan, { ok: true }>;
 
-/** One action node of a wave: a `node:<id>` step, or the steps of an async node. */
-function runAction(deps: Deps, plan: RunPlanOk, id: string, options: StepOptions): Promise<StepResult> {
+/**
+ * One action node of a wave: a `node:<id>` step, or the steps of an async node. While attempt 1 of a sync node waits for
+ * another node run with the same cache key, the wait (`cachewait:<id>:<k>`) and the step that asks again (`cache:<id>:<k>`)
+ * follow, until the node ends.
+ */
+async function runAction(deps: Deps, plan: RunPlanOk, id: string, options: StepOptions): Promise<StepResult> {
   const asyncPlan = plan.nodes[id]?.async;
   if (asyncPlan) return runAsyncNode(deps, id, asyncPlan, options);
-  const name = options.at ? `node:${id}#${options.at.iteration}` : `node:${id}`;
-  return deps.step(name, () => deps.executeAction(id, options), plan.nodes[id]);
+  const name = options.at ? `${id}#${options.at.iteration}` : id;
+  let result: ActionStep = await deps.step(`node:${name}`, () => deps.executeAction(id, options), plan.nodes[id]);
+  for (let k = 1; isCacheWait(result); k++) {
+    await deps.waitForEvent(`cachewait:${name}:${k}`, result.cacheWait.eventId, result.cacheWait.waitMs);
+    const again = { ...options, skips: [] };
+    result = await deps.step(`cache:${name}:${k}`, () => deps.executeAction(id, again), plan.nodes[id]);
+  }
+  return result;
 }
 
 /**

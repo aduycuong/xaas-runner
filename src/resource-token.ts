@@ -1,32 +1,47 @@
-// The run token a node shows to xaas-resource-broker: 32 random bytes, new for every attempt. The runner keeps only its
-// sha256 (in `attempts.resource_token_hash`, with an expiry of the node's timeout + RESOURCE_TOKEN_GRACE_MS); the broker
-// hashes what it receives and finds the attempt, so a copy of the database holds nothing usable.
+// The run token a node shows to xaas-resource-broker: `xrt_<payload>.<signature>`. The payload says which attempt of
+// which node run it is for and what the node may use (`data.resources` of the node, `resources` of its version); the
+// signature is HMAC-SHA256 with RESOURCE_TOKEN_SECRET, which the runner and the broker share. Nothing is stored: the
+// runner makes a new token for each call to the node, and the broker checks the signature, the expiry and that the
+// attempt is still the running one. Copy of the format: resource-broker/src/token.ts (change both together).
 // Architecture: xaas-workflows/docs/kien-truc-upstash-cloudflare-hono.md §5.2.
 
-/** Time a token outlives the node's timeout, for the node's last calls and clock drift. */
+/** Time a token outlives the call it was made for, for the node's last calls and clock drift. */
 export const RESOURCE_TOKEN_GRACE_MS = 60_000;
 
-const toBase64Url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const toHex = (bytes: Uint8Array) => [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+/** What a token gives access to. Short names keep the header small. */
+export type ResourceClaims = {
+  /** Format version. */
+  v: 1;
+  /** Workspace, environment, run and workflow of the run. */
+  ws: string;
+  env: string;
+  run: string;
+  wf: string;
+  /** Node id in the graph, node run, and the attempt the token is for. */
+  node: string;
+  nr: string;
+  at: number;
+  /** `data.resources` of the node: what the workflow chose for each resource name. */
+  res: unknown;
+  /** `resources` of the node version: the names it declares, with their kinds. */
+  dec: unknown;
+  /** Expiry, ms since the epoch. */
+  exp: number;
+};
 
-/** sha256 (hex) of a token: what is stored and looked up. */
-export async function hashResourceToken(token: string): Promise<string> {
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
-}
+const toBase64Url = (bytes: Uint8Array) => {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
 
-export async function newResourceToken(): Promise<{ token: string; hash: string }> {
-  const token = `xrb_${toBase64Url(crypto.getRandomValues(new Uint8Array(32)))}`;
-  return { token, hash: await hashResourceToken(token) };
-}
-
-/**
- * The run token of an attempt of an async node, derived from the attempt id with RESOURCE_TOKEN_SECRET: the runner calls
- * the node more than once in one attempt (`POST /callback`, the status route) and can make the same token again in each
- * step without keeping it anywhere. Stored and checked like a random one (`hashResourceToken`).
- */
-export async function derivedResourceToken(secret: string, attemptId: string): Promise<{ token: string; hash: string }> {
+async function sign(secret: string, text: string): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`resource-token:${attemptId}`)));
-  const token = `xrb_${toBase64Url(mac)}`;
-  return { token, hash: await hashResourceToken(token) };
+  return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text))));
+}
+
+/** A token for one call to a node: valid for `ttlMs` (+ grace), for attempt `claims.at` of node run `claims.nr`. */
+export async function resourceToken(secret: string, claims: Omit<ResourceClaims, "v" | "exp">, ttlMs: number, now = Date.now()): Promise<string> {
+  const payload = toBase64Url(new TextEncoder().encode(JSON.stringify({ v: 1, ...claims, exp: now + ttlMs + RESOURCE_TOKEN_GRACE_MS })));
+  return `xrt_${payload}.${await sign(secret, `xrt_${payload}`)}`;
 }

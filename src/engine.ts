@@ -34,7 +34,7 @@ import {
   variableValue,
   type StoredError,
 } from "./graph";
-import { CACHE_KEY_TIMEOUT_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
+import { CACHE_KEY_TIMEOUT_MS, CACHE_WAIT_MAX_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
 import {
   cacheWindow,
   hashCacheKey,
@@ -48,7 +48,7 @@ import {
   type NodeOutcome,
   type NodeVerdict,
 } from "./logic";
-import { derivedResourceToken, newResourceToken, RESOURCE_TOKEN_GRACE_MS } from "./resource-token";
+import { RESOURCE_TOKEN_GRACE_MS, resourceToken } from "./resource-token";
 
 export type { Sql };
 
@@ -145,6 +145,25 @@ export type StepResult = {
   /** The step also ended the run, so no `finish` step follows. */
   finished: boolean;
   failed?: StoredError;
+};
+
+/**
+ * Attempt 1 of a sync node waits: another node run holds the claim on the same cache key. The function body waits for
+ * `eventId` (at most `waitMs`) and runs the node's step again, which asks the cache again.
+ */
+export type CacheWait = { cacheWait: { eventId: string; waitMs: number } };
+
+/** Result of the step of a sync node. */
+export type ActionStep = StepResult | CacheWait;
+
+export const isCacheWait = (result: ActionStep): result is CacheWait => "cacheWait" in result;
+
+/** What the steps of an action node need besides the database. */
+export type ActionEnv = {
+  /** Signs the run tokens nodes show to xaas-resource-broker (`resource-token.ts`). */
+  resourceTokenSecret: string;
+  /** Wakes the node runs waiting on a cache key (`notify` of Upstash). Best effort: they also look again on their own. */
+  notifyCache(eventId: string): void;
 };
 
 // ---------------------------------------------------------------------------
@@ -256,6 +275,7 @@ export async function loadRun(sql: Sql, runId: string): Promise<RunPlan> {
 
 type RunRow = {
   workspace_id: string;
+  workflow_id: string;
   input: unknown;
   trigger_data: unknown;
   no: number;
@@ -279,6 +299,10 @@ type VersionRow = {
   timeout_ms: number;
   retry_max_attempts: number;
   cache: boolean;
+  retry_backoff: string;
+  retry_base_delay_ms: number;
+  /** `resources` the version declares (names and kinds): they travel in its run tokens. */
+  resources: unknown;
   /** Input schema of the version: its `required` inputs fail on a missing value, the others get `undefined`. */
   input_schema: { required?: unknown } | null;
 };
@@ -292,7 +316,7 @@ function requiredInputs(version: VersionRow | null): string[] | undefined {
 
 async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
   const [runs, nodeRuns] = await sql.transaction([
-    sql`select r.workspace_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
+    sql`select r.workspace_id, r.workflow_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
         from runs r join workflows w on w.id = r.workflow_id join workflow_versions wv on wv.id = r.workflow_version_id
         where r.id = ${runId}`,
     // `input` of a For each holds its items; other inputs are not needed between steps.
@@ -558,7 +582,7 @@ export async function endForEach(sql: Sql, runId: string, nodeId: string): Promi
 
 async function loadVersion(sql: Sql, node: ActionNode): Promise<VersionRow | null> {
   const [row] = await sql`
-    select nv.id, n.key, nv.version, nv.script_name, nv.transport, nv.timeout_ms, nv.retry_max_attempts, nv.cache, nv.input_schema
+    select nv.id, n.key, nv.version, nv.script_name, nv.transport, nv.timeout_ms, nv.retry_max_attempts, nv.retry_backoff, nv.retry_base_delay_ms, nv.cache, nv.resources, nv.input_schema
     from node_versions nv join nodes n on n.id = nv.node_id
     where n.key = ${node.data.nodeKey} and nv.version = ${node.data.version}`;
   return (row as unknown as VersionRow) ?? null;
@@ -589,6 +613,7 @@ async function failRunAt(sql: Sql, runId: string, nodeRunId: string | null, erro
 
 /** What every step of one action node reads first. */
 type ActionScope = {
+  env: ActionEnv;
   runId: string;
   run: RunRow;
   nodeRuns: NodeRunRow[];
@@ -604,7 +629,7 @@ type ActionScope = {
 };
 
 /** Reads the run and the node; ends the step when there is nothing to do (run gone, node gone, run over). */
-async function beginAction(sql: Sql, runId: string, nodeId: string, skips: string[], at: At = null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
+async function beginAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, skips: string[], at: At = null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
   const iteration = at?.iteration ?? null;
   const read = await readRun(sql, runId);
   if (!read) return { ended: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
@@ -624,7 +649,7 @@ async function beginAction(sql: Sql, runId: string, nodeId: string, skips: strin
     await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "cancelled", iteration }])]);
     return { ended: { ends: [{ id: nodeId, status: "cancelled" }], finished: true } };
   }
-  return { scope: { runId, run, nodeRuns, graph, node, label, skipRows, at, iteration } };
+  return { scope: { env, runId, run, nodeRuns, graph, node, label, skipRows, at, iteration } };
 }
 
 /** The node runs of the node this step runs: for its item inside a loop. */
@@ -653,7 +678,7 @@ async function settleAttempt(
   const response = stored.response ?? null;
   if (verdict.ok) {
     const status: NodeStatus = attempt > 1 ? "warning" : "succeeded";
-    await sql.transaction([
+    const written = await sql.transaction([
       ...skipRows,
       sql`update attempts set status = 'succeeded', http_status = coalesce(${verdict.httpStatus}::int, http_status), request = coalesce(${request}::jsonb, request),
             response = coalesce(${response}::jsonb, response), finished_at = now()
@@ -661,6 +686,9 @@ async function settleAttempt(
       succeedNodeRun(sql, scope, nodeRunId, status, verdict.output, attempt),
       sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'info', ${attempt > 1 ? `Succeeded on attempt ${attempt}` : "Succeeded"})`,
     ]);
+    // The output went into the cache: wake the node runs waiting for it.
+    const cached = written[skipRows.length + 1]?.[0]?.key;
+    if (typeof cached === "string") scope.env.notifyCache(await cacheEventId(scope, cached));
     return { kind: "ok", end: { id: node.id, status }, nodeOutput: verdict.output };
   }
   const error = json(verdict.error);
@@ -690,11 +718,18 @@ async function settleAttempt(
 // ---------------------------------------------------------------------------
 // Node cache (`data.settings.cacheTtl` of a node whose version has `cache`)
 // ---------------------------------------------------------------------------
+//
+// Attempt 1 asks the node for its cache key and looks it up. Without a usable entry it claims the key on the
+// `node_cache` row (`claim_node_run_id`, until `claim_expires_at`) and runs the node; the output it stores ends the
+// claim and wakes the node runs waiting on it. A node run that finds the key claimed by another running node run
+// waits (attempt 1 keeps `waiting_since`, no new attempt) and asks again when woken or after a while: a hit ends it,
+// a claim it can take (the owner ended without an output, or went quiet past its lease) lets it run the node itself.
 
 /**
  * Ends a node run that succeeded. When attempt 1 got a cache key (`node_runs.cache_key`), the output is also stored in
  * `node_cache` under it, for the workspace, node version and environment of the run, until the run's TTL is over
- * (`expires_at = 'infinity'` when the node caches forever).
+ * (`expires_at = 'infinity'` when the node caches forever), and the node run's claim on the key ends. Returns the key
+ * when it stored one.
  */
 function succeedNodeRun(sql: Sql, scope: ActionScope, nodeRunId: string, status: NodeStatus, output: unknown, attempt: number): Query {
   const window = cacheWindow(scope.node.data.settings.cacheTtl, MAX_CACHE_TTL_S);
@@ -709,7 +744,16 @@ function succeedNodeRun(sql: Sql, scope: ActionScope, nodeRunId: string, status:
       case when ${seconds}::float8 is null then 'infinity'::timestamptz else now() + ${seconds}::float8 * interval '1 second' end
     from nr where nr.cache_key is not null and ${window.on}::boolean
     on conflict (workspace_id, node_key, node_version, env, key) do update
-      set output = excluded.output, node_run_id = excluded.node_run_id, created_at = now(), expires_at = excluded.expires_at`;
+      set output = excluded.output, node_run_id = excluded.node_run_id, created_at = now(), expires_at = excluded.expires_at,
+        claim_node_run_id = case when node_cache.claim_node_run_id = excluded.node_run_id then null else node_cache.claim_node_run_id end,
+        claim_expires_at = case when node_cache.claim_node_run_id = excluded.node_run_id then null else node_cache.claim_expires_at end
+    returning key`;
+}
+
+/** The event node runs waiting on a cache key wait for. QStash takes letters, digits, `-`, `_` and `.` in it. */
+async function cacheEventId(scope: ActionScope, key: string): Promise<string> {
+  const { run, node } = scope;
+  return `cache-${await hashCacheKey(`${run.workspace_id}|${node.data.nodeKey}|${node.data.version}|${run.env}|${key}`)}`;
 }
 
 /** How long attempt 1 of this node may spend on `POST /cache-key`; 0 when the node is not cached. */
@@ -717,55 +761,148 @@ function cacheKeyTimeoutMs(scope: ActionScope, version: VersionRow, timeoutMs: n
   return version.cache && cacheWindow(scope.node.data.settings.cacheTtl, MAX_CACHE_TTL_S).on ? Math.min(timeoutMs, CACHE_KEY_TIMEOUT_MS) : 0;
 }
 
-type CacheLookup = { kind: "hit"; key: string; output: unknown; storedAt: string } | { kind: "miss" };
+/** How long a claim holds without news from its owner: the attempt, the wait before the next one, and some grace. */
+function leaseMs(attemptMs: number, backoffMs: number): number {
+  return attemptMs + backoffMs + RESOURCE_TOKEN_GRACE_MS;
+}
+
+/** The run token of one call to the node: for this attempt, valid for the call (`ttlMs`) and a grace. */
+function tokenFor(scope: ActionScope, version: VersionRow, nodeRunId: string, attempt: number, ttlMs: number): Promise<string> {
+  const { env, run, runId, node } = scope;
+  return resourceToken(
+    env.resourceTokenSecret,
+    { ws: run.workspace_id, env: run.env, run: runId, wf: run.workflow_id, node: node.id, nr: nodeRunId, at: attempt, res: node.data.resources ?? {}, dec: version.resources ?? [] },
+    ttlMs,
+  );
+}
+
+type CacheLookup =
+  | { kind: "hit"; key: string; output: unknown; storedAt: string }
+  /** No usable entry and this node run holds the claim: it runs the node. */
+  | { kind: "run" }
+  /** Another running node run holds the claim: wait for `eventId`, at most `waitMs`, then ask again. */
+  | { kind: "wait"; eventId: string; waitMs: number; ownerRunNo: number | null };
 
 /**
  * Attempt 1 of a node the workflow caches: asks the node for the key of its input (`POST /cache-key`, with the
- * attempt's headers and run token), keeps its sha256 on the node run and looks it up. An entry younger than the
- * node's TTL is a hit. A node that gives no key, or fails to, is a miss: it runs as usual.
+ * attempt's headers and a run token for the call) and keeps its sha256 on the node run. Null when the node gives no
+ * key, or fails to: the node then runs as usual, without the cache.
  */
-async function lookUpCache(
+async function askCacheKey(
   sql: Sql,
   callNode: CallNode,
   scope: ActionScope,
   version: VersionRow,
-  input: Record<string, unknown>,
+  envelope: Record<string, unknown>,
   nodeRunId: string,
   attempt: number,
-  headers: Record<string, string>,
-  timeoutMs: number,
-): Promise<CacheLookup> {
-  const keyTimeoutMs = cacheKeyTimeoutMs(scope, version, timeoutMs);
-  if (!keyTimeoutMs || attempt !== 1) return { kind: "miss" };
-  const { run, runId, node } = scope;
+  keyTimeoutMs: number,
+): Promise<string | null> {
+  const token = await tokenFor(scope, version, nodeRunId, attempt, keyTimeoutMs);
   const outcome = await callNode({
     scriptName: version.script_name,
     transport: version.transport,
     timeoutMs: keyTimeoutMs,
-    headers,
-    body: JSON.stringify(envelopeFor(scope, version, input)),
+    headers: { ...headersFor(scope.runId, nodeRunId, attempt), "X-XAAS-Resource-Token": token },
+    body: JSON.stringify(envelope),
     path: "/cache-key",
     method: "POST",
   });
   const answer = readCacheKey(outcome, MAX_CACHE_KEY_CHARS);
   if (answer.kind !== "key") {
     const message = answer.kind === "none" ? "The node gave no cache key for this input: it runs." : `No cache key, ${answer.message}: the node runs.`;
-    await sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, ${answer.kind === "none" ? "info" : "warn"}, ${message})`;
-    return { kind: "miss" };
+    await sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, ${answer.kind === "none" ? "info" : "warn"}, ${message})`;
+    return null;
   }
   const key = await hashCacheKey(answer.key);
+  await sql`update node_runs set cache_key = ${key} where id = ${nodeRunId}`;
+  return key;
+}
+
+/**
+ * Looks up `key` for this node run: an entry younger than the node's TTL is a hit. Otherwise the node run claims the
+ * key, for `lease` ms, when nobody else holds it: no claim, its own, a lapsed one, or one whose node run no longer runs
+ * (it failed, was cancelled, or its run was deleted). A claim never removes the stored output: a run with another TTL
+ * may still use it. When another node run holds the claim, this one waits.
+ */
+async function claimCache(sql: Sql, scope: ActionScope, nodeRunId: string, key: string, lease: number): Promise<CacheLookup> {
+  const { run, node } = scope;
+  const ws = run.workspace_id;
+  const nodeKey = node.data.nodeKey;
+  const version = node.data.version;
   const window = cacheWindow(node.data.settings.cacheTtl, MAX_CACHE_TTL_S);
-  // Forever (-1): any entry of this key; otherwise one younger than the TTL.
+  // Forever (-1): any stored output of this key; otherwise one younger than the TTL.
   const seconds = window.on ? window.seconds : null;
-  const [, found] = await sql.transaction([
-    sql`update node_runs set cache_key = ${key} where id = ${nodeRunId}`,
-    sql`select output, created_at from node_cache
-        where workspace_id = ${run.workspace_id}::uuid and node_key = ${node.data.nodeKey} and node_version = ${node.data.version} and env = ${run.env} and key = ${key}
-          and (${seconds}::float8 is null or created_at > now() - ${seconds}::float8 * interval '1 second')
-        limit 1`,
+  const hit = (row: { output: unknown; created_at: Date | string }): CacheLookup => ({ kind: "hit", key, output: row.output, storedAt: new Date(row.created_at).toISOString() });
+
+  const [found] = await sql`
+    select output, created_at from node_cache
+    where workspace_id = ${ws}::uuid and node_key = ${nodeKey} and node_version = ${version} and env = ${run.env} and key = ${key}
+      and output is not null and (${seconds}::float8 is null or created_at > now() - ${seconds}::float8 * interval '1 second')`;
+  if (found) return hit(found as { output: unknown; created_at: Date | string });
+
+  const claimed = await sql`
+    insert into node_cache (workspace_id, node_key, node_version, env, key, output, node_run_id, expires_at, claim_node_run_id, claim_expires_at)
+    values (${ws}::uuid, ${nodeKey}, ${version}, ${run.env}, ${key}, null, null, now() + ${lease}::float8 * interval '1 millisecond',
+      ${nodeRunId}::uuid, now() + ${lease}::float8 * interval '1 millisecond')
+    on conflict (workspace_id, node_key, node_version, env, key) do update
+      set claim_node_run_id = excluded.claim_node_run_id, claim_expires_at = excluded.claim_expires_at, expires_at = greatest(node_cache.expires_at, excluded.expires_at)
+      where not (node_cache.output is not null and (${seconds}::float8 is null or node_cache.created_at > now() - ${seconds}::float8 * interval '1 second'))
+        and (node_cache.claim_node_run_id is null or node_cache.claim_node_run_id = excluded.claim_node_run_id or node_cache.claim_expires_at < now()
+          or not exists (select 1 from node_runs o where o.id = node_cache.claim_node_run_id and o.status = 'running'))
+    returning claim_node_run_id`;
+  if (claimed.length) return { kind: "run" };
+
+  // Someone else holds the claim, or an output was stored in the meantime.
+  const [row] = await sql`
+    select c.output, c.created_at, r.no as owner_run_no,
+      c.output is not null and (${seconds}::float8 is null or c.created_at > now() - ${seconds}::float8 * interval '1 second') as fresh,
+      greatest(0, extract(epoch from (c.claim_expires_at - now())) * 1000)::float8 as lease_left_ms
+    from node_cache c left join node_runs o on o.id = c.claim_node_run_id left join runs r on r.id = o.run_id
+    where c.workspace_id = ${ws}::uuid and c.node_key = ${nodeKey} and c.node_version = ${version} and c.env = ${run.env} and c.key = ${key}`;
+  if (row?.fresh) return hit(row as { output: unknown; created_at: Date | string });
+  const waitMs = Math.min(CACHE_WAIT_MAX_MS, Math.max(1_000, Math.round(Number(row?.lease_left_ms ?? 0))));
+  return { kind: "wait", eventId: await cacheEventId(scope, key), waitMs, ownerRunNo: row?.owner_run_no == null ? null : Number(row.owner_run_no) };
+}
+
+/** A later attempt of the node run that holds the claim on its key: the claim holds for this attempt too. */
+async function renewClaim(sql: Sql, scope: ActionScope, version: VersionRow, nodeRunId: string, lease: number) {
+  if (!version.cache || !cacheWindow(scope.node.data.settings.cacheTtl, MAX_CACHE_TTL_S).on) return;
+  const { run, node } = scope;
+  await sql`
+    update node_cache c set claim_expires_at = now() + ${lease}::float8 * interval '1 millisecond'
+    from node_runs nr
+    where nr.id = ${nodeRunId} and nr.cache_key is not null and c.claim_node_run_id = nr.id
+      and c.workspace_id = ${run.workspace_id}::uuid and c.node_key = ${node.data.nodeKey} and c.node_version = ${node.data.version} and c.env = ${run.env} and c.key = nr.cache_key`;
+}
+
+/** Attempt 1 starts waiting for the node run that holds the claim on its key; nothing is called meanwhile. */
+async function startCacheWait(sql: Sql, scope: ActionScope, nodeRunId: string, attempt: number, wait: Extract<CacheLookup, { kind: "wait" }>, request: string) {
+  const owner = wait.ownerRunNo == null ? "another run" : `run #${wait.ownerRunNo}`;
+  await sql.transaction([
+    ...scope.skipRows,
+    sql`update attempts set waiting_since = coalesce(waiting_since, now()), request = ${request}::jsonb where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
+    sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, 'info',
+          ${`Waiting for ${owner}, which computes the same output (same cache key): this node runs only if that one ends without an output.`})`,
   ]);
-  const row = (found as unknown as { output: unknown; created_at: Date | string }[])[0];
-  return row ? { kind: "hit", key, output: row.output, storedAt: new Date(row.created_at).toISOString() } : { kind: "miss" };
+}
+
+/** A waiting attempt 1 may now run the node itself: the node run that held the claim ended without an output. */
+async function stopCacheWait(sql: Sql, scope: ActionScope, nodeRunId: string, attempt: number) {
+  await sql.transaction([
+    sql`update attempts set waiting_since = null where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
+    sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, 'info',
+          'The run computing the same output ended without one, or stopped answering: this node runs.')`,
+  ]);
+}
+
+/** Attempt 1 of this node, when it waits for the claim on its cache key: its node run and key. */
+async function waitingAttempt(sql: Sql, scope: ActionScope): Promise<{ node_run_id: string; cache_key: string } | null> {
+  const [row] = await sql`
+    select a.node_run_id, nr.cache_key from attempts a join node_runs nr on nr.id = a.node_run_id
+    where nr.run_id = ${scope.runId} and nr.node_id = ${scope.node.id} and nr.iteration is not distinct from ${scope.iteration}::int
+      and a.attempt = 1 and a.waiting_since is not null and a.finished_at is null and nr.cache_key is not null`;
+  return (row as { node_run_id: string; cache_key: string } | undefined) ?? null;
 }
 
 /** A cache hit ends attempt 1 and the node run with the stored output; the node is not run. */
@@ -773,7 +910,7 @@ async function settleCacheHit(sql: Sql, scope: ActionScope, nodeRunId: string, a
   const { runId, node, skipRows } = scope;
   await sql.transaction([
     ...skipRows,
-    sql`update attempts set status = 'succeeded', http_status = 200, request = ${request}::jsonb,
+    sql`update attempts set status = 'succeeded', http_status = 200, request = ${request}::jsonb, waiting_since = null,
           response = ${json({ cache: "hit", key: hit.key, stored_at: hit.storedAt })}::jsonb, finished_at = now()
         where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
     sql`update node_runs set status = 'succeeded', output = ${json(hit.output)}::jsonb, cache_hit = true, attempt_count = ${attempt}, finished_at = now() where id = ${nodeRunId}`,
@@ -891,9 +1028,12 @@ function envelopeFor(scope: ActionScope, version: VersionRow, input: Record<stri
 /**
  * Runs one sync action node; the body of the `node:<id>` step. A failed attempt that may be tried again
  * throws, so Upstash retries the step. A final failure ends the run and is returned, not thrown.
+ *
+ * Attempt 1 of a cached node may find its key claimed by another node run: it then returns `cacheWait`, and the function
+ * body runs this again (`cache:<id>:<k>`) after a wait. That call goes on with the same attempt 1: no new attempt.
  */
-export async function executeAction(sql: Sql, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<StepResult> {
-  const begun = await beginAction(sql, runId, nodeId, options.skips, options.at ?? null);
+export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<ActionStep> {
+  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null);
   if ("ended" in begun) return begun.ended;
   const { scope } = begun;
   const { node, label, iteration } = scope;
@@ -904,42 +1044,68 @@ export async function executeAction(sql: Sql, runId: string, nodeId: string, cal
 
   const maxAttempts = clampToRange(node.data.settings.maxAttempts ?? version.retry_max_attempts, MAX_ATTEMPTS);
   const timeoutMs = clampToRange(node.data.settings.timeout ?? version.timeout_ms, TIMEOUT_MS);
-  // Attempt 1 of a cached node also asks for its cache key, with the same token.
-  const keyTimeoutMs = cacheKeyTimeoutMs(scope, version, timeoutMs);
-  // The run token of this attempt: the node shows it to xaas-resource-broker. Only its hash is stored (with the attempt).
-  const resourceToken = await newResourceToken();
-  const [nodeRun] = await sql`
-    with nr as (
-      insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
-      values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, ${version.id}, 1, ${json(input)}::jsonb)
-      on conflict (run_id, node_id, iteration) do update set attempt_count = node_runs.attempt_count + 1
-      returning id, attempt_count
-    ), at as (
-      insert into attempts (id, node_run_id, attempt, resource_token_hash, resource_token_expires_at)
-      select ${uuidv7()}::uuid, nr.id, nr.attempt_count, ${resourceToken.hash}, now() + ${timeoutMs + keyTimeoutMs + RESOURCE_TOKEN_GRACE_MS} * interval '1 millisecond'
-      from nr where nr.attempt_count <= ${maxAttempts}::int
-      on conflict (node_run_id, attempt) do nothing
-    )
-    select id, attempt_count from nr`;
-  const nodeRunId: string = nodeRun.id;
-  const attempt: number = nodeRun.attempt_count;
+  const envelope = envelopeFor(scope, version, input);
+  const lease = (attempt: number, extraMs = 0) => leaseMs(timeoutMs + extraMs, retryDelayMs(version.retry_backoff, version.retry_base_delay_ms, attempt));
+  const keyRequest = (nodeRunId: string) => json({ headers: headersFor(runId, nodeRunId, 1), path: "/cache-key", body: envelope });
 
-  if (attempt > maxAttempts) {
-    const failure = { code: "ATTEMPTS_EXHAUSTED", message: `The node failed ${maxAttempts} time(s).` };
-    await sql`update node_runs set status = 'failed', error = ${json(failure)}::jsonb, attempt_count = ${maxAttempts}, finished_at = now() where id = ${nodeRunId}`;
-    return finishAfterFailure(sql, scope, failure);
+  let nodeRunId: string;
+  let attempt: number;
+  const waiting = await waitingAttempt(sql, scope);
+  if (waiting) {
+    // Attempt 1 waited for the node run that holds the claim on its key: ask again.
+    nodeRunId = waiting.node_run_id;
+    attempt = 1;
+    const looked = await claimCache(sql, scope, nodeRunId, waiting.cache_key, lease(1));
+    if (looked.kind === "hit") {
+      const done = await settleCacheHit(sql, scope, nodeRunId, attempt, looked, keyRequest(nodeRunId));
+      return afterNodeEnd(sql, scope, done.end, done.nodeOutput, options);
+    }
+    if (looked.kind === "wait") return { cacheWait: { eventId: looked.eventId, waitMs: looked.waitMs } };
+    await stopCacheWait(sql, scope, nodeRunId, attempt);
+  } else {
+    const [nodeRun] = await sql`
+      with nr as (
+        insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
+        values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, ${version.id}, 1, ${json(input)}::jsonb)
+        on conflict (run_id, node_id, iteration) do update set attempt_count = node_runs.attempt_count + 1
+        returning id, attempt_count
+      ), at as (
+        insert into attempts (id, node_run_id, attempt)
+        select ${uuidv7()}::uuid, nr.id, nr.attempt_count from nr where nr.attempt_count <= ${maxAttempts}::int
+        on conflict (node_run_id, attempt) do nothing
+      )
+      select id, attempt_count from nr`;
+    nodeRunId = nodeRun.id;
+    attempt = nodeRun.attempt_count;
+
+    if (attempt > maxAttempts) {
+      const failure = { code: "ATTEMPTS_EXHAUSTED", message: `The node failed ${maxAttempts} time(s).` };
+      await sql`update node_runs set status = 'failed', error = ${json(failure)}::jsonb, attempt_count = ${maxAttempts}, finished_at = now() where id = ${nodeRunId}`;
+      return finishAfterFailure(sql, scope, failure);
+    }
+
+    // Attempt 1 of a cached node asks for its cache key: a hit ends the node run, a claim held elsewhere makes it wait.
+    const keyTimeoutMs = attempt === 1 ? cacheKeyTimeoutMs(scope, version, timeoutMs) : 0;
+    const key = keyTimeoutMs ? await askCacheKey(sql, callNode, scope, version, envelope, nodeRunId, attempt, keyTimeoutMs) : null;
+    if (key) {
+      const looked = await claimCache(sql, scope, nodeRunId, key, lease(1, keyTimeoutMs));
+      if (looked.kind === "hit") {
+        const done = await settleCacheHit(sql, scope, nodeRunId, attempt, looked, keyRequest(nodeRunId));
+        return afterNodeEnd(sql, scope, done.end, done.nodeOutput, options);
+      }
+      if (looked.kind === "wait") {
+        await startCacheWait(sql, scope, nodeRunId, attempt, looked, keyRequest(nodeRunId));
+        return { cacheWait: { eventId: looked.eventId, waitMs: looked.waitMs } };
+      }
+    } else if (attempt > 1) {
+      await renewClaim(sql, scope, version, nodeRunId, lease(attempt));
+    }
   }
 
   const headers = headersFor(runId, nodeRunId, attempt);
-  // Sent to the node, never stored: `headers` (what `attempts.request` keeps) leaves it out.
-  const sentHeaders = { ...headers, "X-XAAS-Resource-Token": resourceToken.token };
-  const envelope = envelopeFor(scope, version, input);
-  const cached = await lookUpCache(sql, callNode, scope, version, input, nodeRunId, attempt, sentHeaders, timeoutMs);
-  if (cached.kind === "hit") {
-    const done = await settleCacheHit(sql, scope, nodeRunId, attempt, cached, json({ headers, path: "/cache-key", body: envelope }));
-    return afterNodeEnd(sql, scope, done.end, done.nodeOutput, options);
-  }
-  const outcome = await callNode({ scriptName: version.script_name, transport: version.transport, timeoutMs, headers: sentHeaders, body: JSON.stringify(envelope) });
+  // The run token travels to the node only: `headers` (what `attempts.request` keeps) leaves it out.
+  const token = await tokenFor(scope, version, nodeRunId, attempt, timeoutMs);
+  const outcome = await callNode({ scriptName: version.script_name, transport: version.transport, timeoutMs, headers: { ...headers, "X-XAAS-Resource-Token": token }, body: JSON.stringify(envelope) });
   const verdict = judgeNodeOutcome(outcome);
   const stored = { request: json({ headers, body: envelope }), response: json(capped(outcome.kind === "response" ? { status: outcome.status, body: outcome.body } : { kind: outcome.kind })) };
 
@@ -954,7 +1120,7 @@ export async function executeAction(sql: Sql, runId: string, nodeId: string, cal
 // ---------------------------------------------------------------------------
 
 /** What the steps of an async node need besides the database: the secrets of callbacks and run tokens. */
-export type AsyncEnv = { ingressUrl: string; callbackSigningKey: string; resourceTokenSecret: string };
+export type AsyncEnv = ActionEnv & { ingressUrl: string; callbackSigningKey: string };
 
 /** Result of a step of an async node, read by the function body (orchestrate). */
 export type AsyncStep =
@@ -963,6 +1129,8 @@ export type AsyncStep =
   | { kind: "accepted"; nodeRunId: string }
   /** The attempt failed and another may follow, after `delayMs`. */
   | { kind: "retry"; delayMs: number }
+  /** Attempt 1 waits: another node run holds the claim on the same cache key. Wait for `eventId` (at most `waitMs`), then ask again. */
+  | { kind: "cache-wait"; eventId: string; waitMs: number }
   /** Polling: the job still runs. `errors`: failed status calls in a row so far. */
   | { kind: "running"; errors: number; retryAfterMs?: number };
 
@@ -976,11 +1144,14 @@ type AttemptRow = {
   callback: { body: unknown; headers: Record<string, string> } | null;
   finished_at: Date | null;
   status: string;
+  /** Attempt 1 waits for the node run that holds the claim on its cache key (`node_runs.cache_key`). */
+  waiting_since: Date | null;
+  cache_key: string | null;
 };
 
 async function readAttempt(sql: Sql, runId: string, nodeId: string, iteration: number | null, attempt: number): Promise<AttemptRow | null> {
   const [row] = await sql`
-    select a.id, a.node_run_id, a.accepted_at, a.job_id, a.status_url, a.callback_at, a.callback, a.finished_at, a.status
+    select a.id, a.node_run_id, a.accepted_at, a.job_id, a.status_url, a.callback_at, a.callback, a.finished_at, a.status, a.waiting_since, nr.cache_key
     from attempts a join node_runs nr on nr.id = a.node_run_id
     where nr.run_id = ${runId} and nr.node_id = ${nodeId} and nr.iteration is not distinct from ${iteration}::int and a.attempt = ${attempt}`;
   return (row as unknown as AttemptRow) ?? null;
@@ -1003,28 +1174,26 @@ async function replayedAttempt(sql: Sql, scope: ActionScope, row: AttemptRow, pl
 }
 
 /** Calls the node again within an attempt (`POST /callback`, the status route), with the attempt's own token. */
-async function callAgain(callNode: CallNode, env: AsyncEnv, scope: ActionScope, version: VersionRow, row: AttemptRow, attempt: number, plan: AsyncPlan, path: string, method: "GET" | "POST", body?: unknown) {
-  const token = await derivedResourceToken(env.resourceTokenSecret, row.id);
-  const headers = { ...headersFor(scope.runId, row.node_run_id, attempt), "X-XAAS-Resource-Token": token.token };
+async function callAgain(callNode: CallNode, scope: ActionScope, version: VersionRow, row: AttemptRow, attempt: number, plan: AsyncPlan, path: string, method: "GET" | "POST", body?: unknown) {
+  const token = await tokenFor(scope, version, row.node_run_id, attempt, plan.timeoutMs);
+  const headers = { ...headersFor(scope.runId, row.node_run_id, attempt), "X-XAAS-Resource-Token": token };
   return callNode({ scriptName: version.script_name, transport: version.transport, timeoutMs: plan.timeoutMs, headers, body: body === undefined ? undefined : JSON.stringify(body), path, method });
 }
 
 /**
  * First step of attempt `attempt` of an async node (`node:<id>:<attempt>`): sends the job. The node answers 202 (wait for
- * its callback, or poll it), its output right away (as a sync node would), or an error.
+ * its callback, or poll it), its output right away (as a sync node would), or an error. Attempt 1 of a cached node may
+ * find its key claimed by another node run: it answers `cache-wait`, and the function body runs this again
+ * (`cache:<id>:1:<k>`) after a wait, with the same attempt.
  */
 export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, nodeId: string, attempt: number, plan: AsyncPlan, callNode: CallNode, options: ActionOptions): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, options.skips, options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const prepared = await prepareCall(sql, scope);
   if (prepared.kind !== "call") return { kind: "ended", result: await endPrepared(sql, scope, prepared, options) };
   const { version, input } = prepared;
 
-  // The token is derived from the attempt id, so a step that runs again makes the same one.
-  const newId = uuidv7();
-  const newToken = await derivedResourceToken(env.resourceTokenSecret, newId);
-  const tokenMs = plan.maxWaitMs + plan.timeoutMs + cacheKeyTimeoutMs(scope, version, plan.timeoutMs) + RESOURCE_TOKEN_GRACE_MS;
   await sql`
     with nr as (
       insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
@@ -1032,8 +1201,7 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
       on conflict (run_id, node_id, iteration) do update set attempt_count = greatest(node_runs.attempt_count, excluded.attempt_count)
       returning id
     )
-    insert into attempts (id, node_run_id, attempt, resource_token_hash, resource_token_expires_at)
-    select ${newId}::uuid, nr.id, ${attempt}, ${newToken.hash}, now() + ${tokenMs} * interval '1 millisecond' from nr
+    insert into attempts (id, node_run_id, attempt) select ${uuidv7()}::uuid, nr.id, ${attempt} from nr
     on conflict (node_run_id, attempt) do nothing`;
   const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
   if (!row) throw new Error("The attempt was just written.");
@@ -1041,14 +1209,38 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
   const replayed = await replayedAttempt(sql, scope, row, plan, attempt, options);
   if (replayed) return replayed;
 
-  const token = row.id === newId ? newToken : await derivedResourceToken(env.resourceTokenSecret, row.id);
   const headers = headersFor(runId, row.node_run_id, attempt);
-  const cached = await lookUpCache(sql, callNode, scope, version, input, row.node_run_id, attempt, { ...headers, "X-XAAS-Resource-Token": token.token }, plan.timeoutMs);
-  if (cached.kind === "hit") {
-    const done = await settleCacheHit(sql, scope, row.node_run_id, attempt, cached, json({ headers, path: "/cache-key", body: envelopeFor(scope, version, input) }));
+  const envelope = envelopeFor(scope, version, input);
+  const keyRequest = json({ headers, path: "/cache-key", body: envelope });
+  const lease = (extraMs = 0) => leaseMs(plan.timeoutMs + plan.maxWaitMs + extraMs, retryDelayMs(plan.backoff, plan.baseDelayMs, attempt));
+  const hitEnds = async (hit: Extract<CacheLookup, { kind: "hit" }>): Promise<AsyncStep> => {
+    const done = await settleCacheHit(sql, scope, row.node_run_id, attempt, hit, keyRequest);
     return { kind: "ended", result: await afterNodeEnd(sql, scope, done.end, done.nodeOutput, options) };
+  };
+  if (attempt === 1 && row.waiting_since && row.cache_key) {
+    // Attempt 1 waited for the node run that holds the claim on its key: ask again.
+    const looked = await claimCache(sql, scope, row.node_run_id, row.cache_key, lease());
+    if (looked.kind === "hit") return hitEnds(looked);
+    if (looked.kind === "wait") return { kind: "cache-wait", eventId: looked.eventId, waitMs: looked.waitMs };
+    await stopCacheWait(sql, scope, row.node_run_id, attempt);
+  } else {
+    // Attempt 1 of a cached node asks for its cache key: a hit ends the node run, a claim held elsewhere makes it wait.
+    const keyTimeoutMs = attempt === 1 ? cacheKeyTimeoutMs(scope, version, plan.timeoutMs) : 0;
+    const key = keyTimeoutMs ? await askCacheKey(sql, callNode, scope, version, envelope, row.node_run_id, attempt, keyTimeoutMs) : null;
+    if (key) {
+      const looked = await claimCache(sql, scope, row.node_run_id, key, lease(keyTimeoutMs));
+      if (looked.kind === "hit") return hitEnds(looked);
+      if (looked.kind === "wait") {
+        await startCacheWait(sql, scope, row.node_run_id, attempt, looked, keyRequest);
+        return { kind: "cache-wait", eventId: looked.eventId, waitMs: looked.waitMs };
+      }
+    } else if (attempt > 1) {
+      await renewClaim(sql, scope, version, row.node_run_id, lease());
+    }
   }
-  const body = envelopeFor(scope, version, input);
+  // The job may run long after this call answers: its run token lasts the max wait too.
+  const token = await tokenFor(scope, version, row.node_run_id, attempt, plan.timeoutMs + plan.maxWaitMs);
+  const body: Record<string, unknown> = { ...envelope };
   if (plan.completion === "callback") {
     const exp = Math.floor((Date.now() + plan.maxWaitMs) / 1000) + CALLBACK_URL_GRACE_S;
     body.callback_url = await callbackUrl(env.ingressUrl, env.callbackSigningKey, row.node_run_id, attempt, exp);
@@ -1057,7 +1249,7 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
     scriptName: version.script_name,
     transport: version.transport,
     timeoutMs: plan.timeoutMs,
-    headers: { ...headers, "X-XAAS-Resource-Token": token.token },
+    headers: { ...headers, "X-XAAS-Resource-Token": token },
     body: JSON.stringify(body),
   });
   // What the attempt keeps: the callback URL works as a credential, so only its path.
@@ -1105,7 +1297,7 @@ export async function completeAsyncAttempt(
   timedOut: boolean,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, [], options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
@@ -1122,7 +1314,7 @@ export async function completeAsyncAttempt(
     const version = await loadVersion(sql, scope.node);
     if (!version) throw new Error("The node version was there when the attempt started.");
     const [nodeRun] = await sql`select input from node_runs where id = ${row.node_run_id}`;
-    const outcome = await callAgain(callNode, env, scope, version, row, attempt, plan, "/callback", "POST", {
+    const outcome = await callAgain(callNode, scope, version, row, attempt, plan, "/callback", "POST", {
       job_id: row.job_id,
       payload: row.callback.body,
       headers: row.callback.headers,
@@ -1149,7 +1341,7 @@ export async function pollAsyncAttempt(
   callNode: CallNode,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, runId, nodeId, [], options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
@@ -1163,7 +1355,7 @@ export async function pollAsyncAttempt(
 
   const version = await loadVersion(sql, scope.node);
   if (!version) throw new Error("The node version was there when the attempt started.");
-  const outcome = await callAgain(callNode, env, scope, version, row, attempt, plan, row.status_url, "GET");
+  const outcome = await callAgain(callNode, scope, version, row, attempt, plan, row.status_url, "GET");
   await sql`update attempts set poll_count = poll_count + 1, last_polled_at = now() where id = ${row.id}`;
   const judged = judgePollOutcome(outcome);
   // The node is asked even after its max wait: the branches of a wave move together, so a poll can come late
