@@ -51,7 +51,8 @@
     { "binding": "NODE_SCRAPECREATORS_REQUEST_V2_0_0", "service": "node-scrapecreators-request-v2-0-0" },
     { "binding": "NODE_FILES_FIND_V1_0_0", "service": "node-files-find-v1-0-0" },
     { "binding": "NODE_FILES_SET_PROPERTIES_V1_0_0", "service": "node-files-set-properties-v1-0-0" },
-    { "binding": "NODE_FILES_EMBED_V1_0_0", "service": "node-files-embed-v1-0-0" }
+    { "binding": "NODE_FILES_EMBED_V1_0_0", "service": "node-files-embed-v1-0-0" },
+    { "binding": "NODE_FILES_FIND_V1_1_0", "service": "node-files-find-v1-1-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
