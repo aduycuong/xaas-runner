@@ -1,7 +1,9 @@
 import { serve, type WorkflowBindings } from "@upstash/workflow/hono";
 import { Hono } from "hono";
-import { connect, databaseUrl } from "./db";
+import { callSignatureValid, callSteps, MAX_CALL_MS, raceDeadline } from "./call";
+import { connect, databaseUrl, type Sql } from "./db";
 import {
+  claimCall,
   completeAsyncAttempt,
   endForEach,
   executeAction,
@@ -10,6 +12,7 @@ import {
   finishWithSkips,
   loadRun,
   pollAsyncAttempt,
+  readCallResult,
   runBuiltIns,
   startAsyncAttempt,
   isCacheWait,
@@ -17,12 +20,13 @@ import {
   type AsyncEnv,
   type AsyncStep,
   type CallNode,
+  type RunPlan,
 } from "./engine";
 import { emitEvent, RUNNER_NODES } from "./emit-event";
 import { bindingName } from "./logic";
 import { notifyCacheWaiters, publishRunFinished, publishRunNode } from "./notify";
-import { orchestrate } from "./orchestrate";
-import { createRealtime, runEvents, type RtdbEnv } from "./rtdb";
+import { orchestrate, type Deps } from "./orchestrate";
+import { createRealtime, runEvents, type Realtime, type RtdbEnv } from "./rtdb";
 import { createTiming } from "./timing";
 
 /** Secrets and vars. The service bindings to node Workers are read by name in `createCallNode`. */
@@ -87,6 +91,91 @@ function createCallNode(env: Record<string, unknown>): CallNode {
     }
     return { kind: "response", status: response.status, body: await response.json().catch(() => null) };
   };
+}
+
+type RunParts = { sql: Sql; rt: Realtime; runId: string; plan: RunPlan; callNode: CallNode; waitUntil: (promise: Promise<unknown>) => void };
+
+/** What a run does in its steps, the same on Upstash (`/run/v4`) and in a call (`/run/call`); `steps` is how a step is run. */
+function runDeps(env: Bindings, { sql, rt, runId, plan, callNode, waitUntil }: RunParts, steps: Pick<Deps, "step" | "sleep" | "waitForEvent">): { deps: Deps; endRun: (status: "succeeded" | "failed") => void } {
+  const events = plan.ok ? runEvents(rt, { runId, ...plan.info }) : null;
+  const endRun = (status: "succeeded" | "failed") => {
+    events?.runEnded(status);
+    // A test run starts nothing else: no queue to advance, no event trigger to fire.
+    if (!plan.ok || !plan.info.test) waitUntil(publishRunFinished(env, runId));
+  };
+  // A node starts (or an async node starts waiting): the status callbacks that follow nodes hear of it, at most every 5 s.
+  const nodeStarted = () => {
+    if (plan.ok && plan.info.reportsNodes) waitUntil(publishRunNode(env, runId));
+  };
+  const skipped = (ids: string[]) => ids.forEach((id) => events?.nodeEnded(id, "skipped"));
+  const ended = (ends: { id: string; status: string }[]) => ends.forEach((end) => events?.nodeEnded(end.id, end.status));
+  /** Realtime updates once an async node's step ended it. Inside a For each loop only the end of the run: `each-end` sets the node's status. */
+  const asyncEnded = (step: AsyncStep, inLoop = false): AsyncStep => {
+    if (step.kind !== "ended") return step;
+    if (!inLoop) ended(step.result.ends);
+    if (step.result.failed) endRun("failed");
+    else if (step.result.finished && !step.result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
+    return step;
+  };
+
+  const deps: Deps = {
+    step: steps.step,
+    sleep: steps.sleep,
+    waitForEvent: steps.waitForEvent,
+    executeAction: async (nodeId, options) => {
+      events?.nodeRunning(nodeId);
+      nodeStarted();
+      if (!options.at) skipped(options.skips);
+      const result = await executeAction(sql, actionEnv(env, waitUntil), runId, nodeId, callNode, options);
+      // Attempt 1 waits for another node run with the same cache key: nothing ended yet.
+      if (isCacheWait(result)) return result;
+      if (!options.at) ended(result.ends);
+      if (result.failed) endRun("failed");
+      else if (result.finished && !result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
+      return result;
+    },
+    runBuiltIns: async (wire, skips, at) => {
+      // Inside a For each loop a node has one realtime status for all its items, set by `each-end`.
+      if (!at) skipped(skips);
+      const result = await runBuiltIns(sql, runId, wire, skips, at);
+      if (!at) ended(result.ends);
+      return result;
+    },
+    startForEach: async (nodeId, skips) => {
+      events?.nodeRunning(nodeId);
+      nodeStarted();
+      skipped(skips);
+      const started = await startForEach(sql, runId, nodeId, skips);
+      if (started.kind === "ended") {
+        ended(started.result.ends);
+        if (started.result.failed) endRun("failed");
+      }
+      return started;
+    },
+    endForEach: async (nodeId) => {
+      const result = await endForEach(sql, runId, nodeId);
+      ended(result.ends);
+      return result;
+    },
+    finish: async (status, skips, error) => {
+      skipped(skips);
+      await finishWithSkips(sql, runId, status, skips, error);
+      endRun(status);
+    },
+    startAsync: async (nodeId, attempt, asyncPlan, options) => {
+      if (attempt === 1) {
+        events?.nodeRunning(nodeId);
+        nodeStarted();
+        if (!options.at) skipped(options.skips);
+      }
+      return asyncEnded(await startAsyncAttempt(sql, asyncEnv(env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, options), Boolean(options.at));
+    },
+    completeAsync: async (nodeId, attempt, asyncPlan, timedOut, options) =>
+      asyncEnded(await completeAsyncAttempt(sql, asyncEnv(env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options), Boolean(options.at)),
+    pollAsync: async (nodeId, attempt, poll, errors, asyncPlan, options) =>
+      asyncEnded(await pollAsyncAttempt(sql, asyncEnv(env, waitUntil), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options), Boolean(options.at)),
+  };
+  return { deps, endRun };
 }
 
 const app = new Hono<{ Bindings: Bindings; Variables: object }>();
@@ -161,87 +250,15 @@ app.post("/run/v4", async (c) => {
         if (loaded.ok) runEvents(rt, { runId, ...loaded.info }).started();
         return loaded;
       }));
-      const events = plan.ok ? runEvents(rt, { runId, ...plan.info }) : null;
-      const endRun = (status: "succeeded" | "failed") => {
-        events?.runEnded(status);
-        // A test run starts nothing else: no queue to advance, no event trigger to fire.
-        if (!plan.ok || !plan.info.test) c.executionCtx.waitUntil(publishRunFinished(c.env, runId));
-      };
-      // A node starts (or an async node starts waiting): the status callbacks that follow nodes hear of it, at most every 5 s.
-      const nodeStarted = () => {
-        if (plan.ok && plan.info.reportsNodes) c.executionCtx.waitUntil(publishRunNode(c.env, runId));
-      };
-      const skipped = (ids: string[]) => ids.forEach((id) => events?.nodeEnded(id, "skipped"));
-      const ended = (ends: { id: string; status: string }[]) => ends.forEach((end) => events?.nodeEnded(end.id, end.status));
-      /** Realtime updates once an async node's step ended it. Inside a For each loop only the end of the run: `each-end` sets the node's status. */
-      const asyncEnded = (step: AsyncStep, inLoop = false): AsyncStep => {
-        if (step.kind !== "ended") return step;
-        if (!inLoop) ended(step.result.ends);
-        if (step.result.failed) endRun("failed");
-        else if (step.result.finished && !step.result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
-        return step;
-      };
-
-      await orchestrate(plan, {
+      const { deps } = runDeps(c.env, { sql, rt, runId, plan, callNode, waitUntil }, {
         step: (name, fn, settings) => context.run(name, () => timing.step(name, fn), settings),
-        executeAction: async (nodeId, options) => {
-          events?.nodeRunning(nodeId);
-          nodeStarted();
-          if (!options.at) skipped(options.skips);
-          const result = await executeAction(sql, actionEnv(c.env, waitUntil), runId, nodeId, callNode, options);
-          // Attempt 1 waits for another node run with the same cache key: nothing ended yet.
-          if (isCacheWait(result)) return result;
-          if (!options.at) ended(result.ends);
-          if (result.failed) endRun("failed");
-          else if (result.finished && !result.ends.some((end) => end.status === "cancelled")) endRun("succeeded");
-          return result;
-        },
-        runBuiltIns: async (wire, skips, at) => {
-          // Inside a For each loop a node has one realtime status for all its items, set by `each-end`.
-          if (!at) skipped(skips);
-          const result = await runBuiltIns(sql, runId, wire, skips, at);
-          if (!at) ended(result.ends);
-          return result;
-        },
-        startForEach: async (nodeId, skips) => {
-          events?.nodeRunning(nodeId);
-          nodeStarted();
-          skipped(skips);
-          const started = await startForEach(sql, runId, nodeId, skips);
-          if (started.kind === "ended") {
-            ended(started.result.ends);
-            if (started.result.failed) endRun("failed");
-          }
-          return started;
-        },
-        endForEach: async (nodeId) => {
-          const result = await endForEach(sql, runId, nodeId);
-          ended(result.ends);
-          return result;
-        },
-        finish: async (status, skips, error) => {
-          skipped(skips);
-          await finishWithSkips(sql, runId, status, skips, error);
-          endRun(status);
-        },
         sleep: (name, ms) => context.sleep(name, Math.max(1, Math.ceil(ms / 1000))),
         waitForEvent: async (name, eventId, timeoutMs) => {
           const event = await context.waitForEvent(name, eventId, { timeout: Math.max(1, Math.ceil(timeoutMs / 1000)) });
           return { timeout: event.timeout };
         },
-        startAsync: async (nodeId, attempt, asyncPlan, options) => {
-          if (attempt === 1) {
-            events?.nodeRunning(nodeId);
-            nodeStarted();
-            if (!options.at) skipped(options.skips);
-          }
-          return asyncEnded(await startAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, options), Boolean(options.at));
-        },
-        completeAsync: async (nodeId, attempt, asyncPlan, timedOut, options) =>
-          asyncEnded(await completeAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, asyncPlan, callNode, timedOut, options), Boolean(options.at)),
-        pollAsync: async (nodeId, attempt, poll, errors, asyncPlan, options) =>
-          asyncEnded(await pollAsyncAttempt(sql, asyncEnv(c.env, waitUntil), runId, nodeId, attempt, poll, errors, asyncPlan, callNode, options), Boolean(options.at)),
       });
+      await orchestrate(plan, deps);
     },
     {
       // Reached only when Upstash runs out of retries, i.e. for failures around the nodes.
@@ -263,6 +280,55 @@ app.post("/run/v4", async (c) => {
     timing.done({ status, colo: cf?.colo ?? null, messageId: c.req.header("upstash-message-id") ?? null, retried: c.req.header("upstash-retried") ?? null });
     // A Worker cannot reuse a socket across requests: close this step's connections once it is answered.
     c.executionCtx.waitUntil(sql.end());
+  }
+});
+
+/**
+ * Runs one run inside this request and answers with its result (milestone 29 of the app). Only the ingress calls it, through
+ * its service binding, with a signature; a run is taken once. The answer comes at the deadline at the latest; a node still
+ * running then may finish in the background, but nothing follows it.
+ */
+app.post("/run/call", async (c) => {
+  if (!c.env.CALLBACK_SIGNING_KEY) return c.json({ error: "call_not_configured" }, 503);
+  const raw = await c.req.text();
+  if (!(await callSignatureValid(c.env.CALLBACK_SIGNING_KEY, c.req.header("x-xaas-timestamp"), c.req.header("x-xaas-signature"), raw))) return c.json({ error: "invalid_signature" }, 401);
+  const { runId, budgetMs } = JSON.parse(raw) as { runId: string; budgetMs: number };
+  const deadline = Date.now() + Math.min(MAX_CALL_MS, Math.max(0, Number(budgetMs) || 0));
+
+  const timing = createTiming();
+  const sql = timing.sql(connect(databaseUrl(c.env)));
+  const waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
+  const steps = callSteps(deadline);
+  try {
+    if (!(await claimCall(sql, runId))) return c.json({ error: "run_not_startable" }, 409);
+    timing.functionStarted();
+    const rt = createRealtime(c.env, waitUntil);
+    const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>));
+    const run: { end?: (status: "succeeded" | "failed") => void } = {};
+    const work = (async () => {
+      const plan = await steps.step("load", () => timing.step("load", () => loadRun(sql, runId)));
+      if (plan.ok) runEvents(rt, { runId, ...plan.info }).started();
+      const { deps, endRun } = runDeps(c.env, { sql, rt, runId, plan, callNode, waitUntil }, { ...steps, step: (name, fn) => steps.step(name, () => timing.step(name, fn)) });
+      run.end = endRun;
+      // The ingress refuses these before it makes a run; a version published meanwhile could still bring one.
+      const waits = plan.ok && Object.values(plan.nodes).some((node) => node.async);
+      await orchestrate(waits ? { ok: false, error: { code: "WORKFLOW_NOT_CALLABLE", message: "The workflow has a node that waits for an outside result." } } : plan, deps);
+    })();
+    const end = await raceDeadline(work, steps, deadline - Date.now());
+    // Kept alive until a node still running has ended: its step writes to the database.
+    waitUntil(work.catch(() => {}));
+    const now = end.kind === "ended" ? null : await readCallResult(sql, runId);
+    // It may have ended at the very moment the time was up.
+    if (end.kind !== "ended" && (now?.status === "queued" || now?.status === "running")) {
+      await failRun(sql, runId, end.kind === "timeout" ? { code: "CALL_TIMEOUT", message: "The run did not finish in the time of a call." } : { code: "ENGINE_FAILURE", message: end.message.slice(0, 500) });
+      if (run.end) run.end("failed");
+      else waitUntil(publishRunFinished(c.env, runId));
+    }
+    const result = await readCallResult(sql, runId);
+    return result ? c.json(result) : c.json({ error: "run_not_found" }, 404);
+  } finally {
+    timing.done({ call: true });
+    waitUntil(steps.settled().then(() => sql.end()));
   }
 });
 
