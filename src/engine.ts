@@ -304,14 +304,20 @@ type VersionRow = {
   /** `resources` the version declares (names and kinds): they travel in its run tokens. */
   resources: unknown;
   /** Input schema of the version: its `required` inputs fail on a missing value, the others get `undefined`. */
-  input_schema: { required?: unknown } | null;
+  input_schema: { required?: unknown; properties?: unknown } | null;
 };
 
-/** Names of the inputs a node version requires; without a version every input counts as required. */
+/**
+ * Names of the inputs whose expressions must all find a value: the ones the node version requires, and optional ones
+ * marked `x-strict` (a condition of `files.find`: a part that found nothing must not just drop out). Without a version
+ * every input counts as one.
+ */
 function requiredInputs(version: VersionRow | null): string[] | undefined {
   if (!version) return undefined;
   const required = version.input_schema?.required;
-  return Array.isArray(required) ? required.filter((name): name is string => typeof name === "string") : [];
+  const names = Array.isArray(required) ? required.filter((name): name is string => typeof name === "string") : [];
+  const properties = (version.input_schema?.properties ?? {}) as Record<string, { "x-strict"?: unknown } | null>;
+  return [...new Set([...names, ...Object.keys(properties).filter((name) => properties[name]?.["x-strict"] === true)])];
 }
 
 async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
