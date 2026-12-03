@@ -102,8 +102,14 @@ export type NodeCall = {
 };
 export type CallNode = (call: NodeCall) => Promise<NodeOutcome>;
 
-/** A node attempt failed and may be tried again. Thrown so that Upstash retries the step. */
-export class NodeAttemptError extends Error {}
+/** A node attempt failed and may be tried again, after `delayMs`. Thrown so that the step runs again (by Upstash, or `call.ts`). */
+export class NodeAttemptError extends Error {
+  readonly delayMs: number;
+  constructor(message: string, delayMs = 0) {
+    super(message);
+    this.delayMs = delayMs;
+  }
+}
 
 /** Upstash retries on top of a node's own attempts, for failures around the call (database, network). */
 const INFRA_RETRIES = 2;
@@ -1116,7 +1122,7 @@ export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nod
   const stored = { request: json({ headers, body: envelope }), response: json(capped(outcome.kind === "response" ? { status: outcome.status, body: outcome.body } : { kind: outcome.kind })) };
 
   const settled = await settleAttempt(sql, scope, nodeRunId, attempt, maxAttempts, verdict, stored);
-  if (settled.kind === "retry") throw new NodeAttemptError(verdict.ok ? "retry" : `${verdict.error.code}: ${verdict.error.message}`);
+  if (settled.kind === "retry") throw new NodeAttemptError(verdict.ok ? "retry" : `${verdict.error.code}: ${verdict.error.message}`, retryDelayMs(version.retry_backoff, version.retry_base_delay_ms, attempt));
   if (settled.kind === "ended") return settled.result;
   return afterNodeEnd(sql, scope, settled.end, settled.nodeOutput, options);
 }
@@ -1445,6 +1451,18 @@ export async function finishWithSkips(sql: Sql, runId: string, status: "succeede
     }
   }
   await finishRun(sql, runId, status, error);
+}
+
+/** Takes the run of a call (`runs.mode`), once: a request sent twice does not run it twice. */
+export async function claimCall(sql: Sql, runId: string): Promise<boolean> {
+  const rows = await sql`update runs set started_at = now() where id = ${runId}::uuid and mode = 'call' and status = 'queued' and started_at is null returning id`;
+  return rows.length > 0;
+}
+
+/** What a call answers with once its run ended. */
+export async function readCallResult(sql: Sql, runId: string): Promise<{ status: string; output: unknown; error: StoredError | null } | null> {
+  const [row] = await sql`select status, output, error from runs where id = ${runId}::uuid`;
+  return row ? { status: String(row.status), output: row.status === "succeeded" ? (row.output ?? null) : null, error: (row.error as StoredError | null) ?? null } : null;
 }
 
 /** Ends a run the engine gave up on (Upstash ran out of retries), with any node run still running. */

@@ -5,6 +5,7 @@ Worker chạy các run của XaaS Workflows. Upstash Workflow gọi `POST /run/v
 | Route | Ai gọi | Xác thực |
 | --- | --- | --- |
 | `POST /run/v4` | Upstash Workflow | Chữ ký Upstash (signing keys) |
+| `POST /run/call` | Ingress, qua service binding: chạy cả run trong một request, tối đa 25 giây (`src/call.ts`) | HMAC bằng `CALLBACK_SIGNING_KEY` |
 | `GET /nodes/<tên Worker>/health` | Script deploy node | Bearer `RUNNER_ADMIN_TOKEN` |
 | `GET /health` | Uptime monitor | Không |
 
