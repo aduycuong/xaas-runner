@@ -16,12 +16,53 @@ export type NodeOutcome =
   /** The node cannot be reached at all, e.g. its binding is missing. Retrying will not help. */
   | { kind: "unavailable"; message: string };
 
+/** `usage` is there only when the node reported some (a failed call may still have cost something). */
 export type NodeVerdict =
-  | { ok: true; output: Record<string, unknown>; httpStatus: number | null }
-  | { ok: false; retryable: boolean; error: StoredError; httpStatus: number | null };
+  | { ok: true; output: Record<string, unknown>; httpStatus: number | null; usage?: NodeUsage[] }
+  | { ok: false; retryable: boolean; error: StoredError; httpStatus: number | null; usage?: NodeUsage[] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * One line of what a node used (`usage` of its answer, milestone 32.3): `quantity` of `meter` (tokens, requests,
+ * images…) at `provider` / `model`. `key_source`: the platform's built-in key (charged in credits) or the workspace's own
+ * secret (recorded at 0 credits). `hold_id`: the hold the broker made for the call, settled at the actual cost.
+ */
+export type NodeUsage = { meter: string; quantity: number; provider: string; model: string; key_source: "builtin" | "workspace"; hold_id?: string };
+
+/** Lines of `usage` kept from one answer; more are dropped. */
+export const MAX_USAGE_LINES = 50;
+const METER = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/;
+const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+
+/** The valid lines of a node's `usage`; a line that does not read is dropped (a node cannot make the runner fail). */
+export function readUsage(value: unknown): NodeUsage[] {
+  if (!Array.isArray(value)) return [];
+  const lines: NodeUsage[] = [];
+  for (const item of value.slice(0, MAX_USAGE_LINES)) {
+    if (!isRecord(item)) continue;
+    const meter = text(item.meter, 100);
+    const quantity = item.quantity;
+    if (!METER.test(meter) || typeof quantity !== "number" || !Number.isFinite(quantity) || quantity < 0) continue;
+    const holdId = text(item.hold_id, 200);
+    lines.push({
+      meter,
+      quantity,
+      provider: text(item.provider, 100),
+      model: text(item.model, 200),
+      key_source: item.key_source === "builtin" ? "builtin" : "workspace",
+      ...(holdId ? { hold_id: holdId } : {}),
+    });
+  }
+  return lines;
+}
+
+/** `{ usage }` of an answer body when it has valid lines, else nothing. */
+function usageOf(body: unknown): { usage?: NodeUsage[] } {
+  const usage = isRecord(body) ? readUsage(body.usage) : [];
+  return usage.length ? { usage } : {};
 }
 
 /**
@@ -41,12 +82,13 @@ export function judgeNodeOutcome(outcome: NodeOutcome): NodeVerdict {
 
   const { status, body } = outcome;
   if (status >= 200 && status < 300) {
-    if (isRecord(body) && isRecord(body.output)) return { ok: true, output: body.output, httpStatus: status };
+    if (isRecord(body) && isRecord(body.output)) return { ok: true, output: body.output, httpStatus: status, ...usageOf(body) };
     return {
       ok: false,
       retryable: false,
       httpStatus: status,
       error: { code: "INVALID_OUTPUT", message: 'The node answered without an "output" object.' },
+      ...usageOf(body),
     };
   }
 
@@ -59,6 +101,7 @@ export function judgeNodeOutcome(outcome: NodeOutcome): NodeVerdict {
       code: typeof reported.code === "string" ? reported.code : `HTTP_${status}`,
       message: typeof reported.message === "string" ? reported.message : `The node answered ${status}.`,
     },
+    ...usageOf(body),
   };
 }
 
@@ -75,8 +118,8 @@ function reportedError(value: unknown, fallbackCode: string, retryableByDefault:
 
 /** A callback body without a handler on the node: `{ output }` or `{ error }`. A reported error is final unless it says `retryable`. */
 export function judgeCallbackBody(body: unknown): NodeVerdict {
-  if (isRecord(body) && isRecord(body.output)) return { ok: true, output: body.output, httpStatus: null };
-  if (isRecord(body) && isRecord(body.error)) return { ok: false, httpStatus: null, ...reportedError(body.error, "NODE_FAILED", false) };
+  if (isRecord(body) && isRecord(body.output)) return { ok: true, output: body.output, httpStatus: null, ...usageOf(body) };
+  if (isRecord(body) && isRecord(body.error)) return { ok: false, httpStatus: null, ...reportedError(body.error, "NODE_FAILED", false), ...usageOf(body) };
   return { ok: false, retryable: false, httpStatus: null, error: { code: "INVALID_CALLBACK", message: 'The callback had neither an "output" nor an "error" object.' } };
 }
 
@@ -96,8 +139,8 @@ export function judgePollOutcome(outcome: NodeOutcome): PollVerdict {
     const retryAfter = isRecord(body) && typeof body.retry_after_ms === "number" && body.retry_after_ms > 0 ? body.retry_after_ms : undefined;
     return { kind: "running", ...(retryAfter !== undefined ? { retryAfterMs: retryAfter } : {}) };
   }
-  if (status === "succeeded" && isRecord(body) && isRecord(body.output)) return { kind: "ended", verdict: { ok: true, output: body.output, httpStatus: 200 } };
-  if (status === "failed" && isRecord(body)) return { kind: "ended", verdict: { ok: false, httpStatus: 200, ...reportedError(body.error, "NODE_FAILED", false) } };
+  if (status === "succeeded" && isRecord(body) && isRecord(body.output)) return { kind: "ended", verdict: { ok: true, output: body.output, httpStatus: 200, ...usageOf(body) } };
+  if (status === "failed" && isRecord(body)) return { kind: "ended", verdict: { ok: false, httpStatus: 200, ...reportedError(body.error, "NODE_FAILED", false), ...usageOf(body) } };
   return { kind: "ended", verdict: { ok: false, retryable: false, httpStatus: 200, error: { code: "INVALID_STATUS", message: 'The status route answered without a valid "status".' } } };
 }
 

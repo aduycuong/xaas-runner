@@ -1,5 +1,6 @@
 import { serve, type WorkflowBindings } from "@upstash/workflow/hono";
 import { Hono } from "hono";
+import { Redis } from "@upstash/redis/cloudflare";
 import { callSignatureValid, callSteps, MAX_CALL_MS, raceDeadline } from "./call";
 import { connect, databaseUrl, type Sql } from "./db";
 import {
@@ -43,12 +44,22 @@ type Bindings = WorkflowBindings & RtdbEnv & {
   CALLBACK_SIGNING_KEY?: string;
   /** Signs the run tokens nodes show to xaas-resource-broker (resource-token.ts): the same value as the broker's. */
   RESOURCE_TOKEN_SECRET?: string;
+  /** Upstash Redis of the credit balance (milestone 32). Without them usage is still written; the reconcile sweep settles the balance. */
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
 };
+
+/** One Redis client per isolate (REST: nothing to keep open). */
+let redis: Redis | null | undefined;
+function creditRedis(env: Bindings): Redis | null {
+  if (redis === undefined) redis = env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN ? new Redis({ url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN }) : null;
+  return redis;
+}
 
 /** What every action node needs; a run that reaches one without it fails with a clear message. */
 function actionEnv(env: Bindings, waitUntil: (promise: Promise<unknown>) => void): ActionEnv {
   if (!env.RESOURCE_TOKEN_SECRET) throw new Error("Action nodes need RESOURCE_TOKEN_SECRET on the runner.");
-  return { resourceTokenSecret: env.RESOURCE_TOKEN_SECRET, notifyCache: (eventId) => waitUntil(notifyCacheWaiters(env, eventId)) };
+  return { resourceTokenSecret: env.RESOURCE_TOKEN_SECRET, notifyCache: (eventId) => waitUntil(notifyCacheWaiters(env, eventId)), redis: creditRedis(env) };
 }
 
 /** What async nodes need on top. */

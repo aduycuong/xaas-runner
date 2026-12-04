@@ -66,6 +66,7 @@ npx wrangler secret put RUNNER_ADMIN_TOKEN
 | `RUNNER_ADMIN_TOKEN` | Tự sinh một chuỗi ngẫu nhiên dài; đặt cùng giá trị vào `.env` của app |
 | `CALLBACK_SIGNING_KEY` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với ingress (runner ký `callback_url` của node Async, ingress kiểm) |
 | `RESOURCE_TOKEN_SECRET` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với `xaas-resource-broker`: runner ký token run cho mỗi lần gọi node, broker kiểm. Thiếu thì mọi action node fail |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Redis của số dư credit (cột mốc 32), cùng giá trị với app. Runner trừ credit của `usage` node báo (built-in key). Thiếu thì usage vẫn ghi vào `usage_events`, số dư Redis do sweep đối soát chỉnh |
 | `QSTASH_URL` (tùy chọn) | Chỉ khi QStash của bạn không ở endpoint mặc định (theo vùng); đặt bằng `wrangler secret put` như trên |
 
 Không đặt `UPSTASH_WORKFLOW_URL` trên Cloudflare: biến đó chỉ dùng ở local khi chạy qua tunnel.
