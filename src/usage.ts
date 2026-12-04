@@ -3,7 +3,7 @@
 // Postgres is the source of truth: when Redis cannot be reached the use is still written, and the reconcile sweep
 // brings the balance in line.
 
-import { computeMicroCredits, findCreditRate, type CreditRate } from "./credit-rates";
+import { computeMicroCredits, findCreditRate, loadRates, type CreditRate } from "./credit-rates";
 import { createCreditStore, type CreditRedis } from "./credit-store";
 import type { Query, Sql } from "./db";
 import { type NodeUsage, uuidv7 } from "./logic";
@@ -75,4 +75,46 @@ export async function settleCredits(sql: Sql, redis: CreditRedis | null, place: 
       : await store.charge(place.workspaceId, `${place.nodeRunId}:${place.attempt}:${line.seq}`, line.microCredits, { force: true });
     if (result.status === "unavailable") console.error("[usage] Redis did not answer: the balance is settled by the reconcile sweep", result.error);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Node run fee (milestone 32.4)
+// ---------------------------------------------------------------------------
+
+/** The meter of the fee every action node run pays when the node is called (not on a cache hit, never in an editor test). */
+export const NODE_RUN_METER = "node_run";
+
+/** The fee of one node run in micro-credits and its category; 0 (and logged) when `credit_rates` has no `node_run` row. */
+export function nodeRunFee(rates: readonly CreditRate[], at = Date.now()): { microCredits: number; category: string } {
+  const rate = findCreditRate(rates, { meter: NODE_RUN_METER }, at);
+  if (!rate) {
+    console.error(`[usage] no credit rate for meter "${NODE_RUN_METER}": node runs are free until one is added`);
+    return { microCredits: 0, category: NODE_RUN_METER };
+  }
+  return { microCredits: computeMicroCredits(1, rate.microCreditsPerUnit), category: rate.category };
+}
+
+/**
+ * Takes the node run fee from the Redis balance before the node is called: once per node run (`node_run:<id>`, so
+ * retries and steps that run again do not pay twice). `exhausted`: the balance is below the fee, do not call the node.
+ * Redis out of reach or not set up lets the node run: the fee is still written with the attempt, the sweep settles it.
+ */
+export async function chargeNodeRunFee(sql: Sql, redis: CreditRedis | null, place: Pick<UsagePlace, "workspaceId" | "nodeRunId" | "test">): Promise<"free" | "charged" | "exhausted"> {
+  if (place.test) return "free";
+  const fee = nodeRunFee(await loadRates(sql));
+  if (!redis || fee.microCredits === 0) return "charged";
+  const store = createCreditStore(redis, { loadBalance: (workspaceId) => ledgerBalance(sql, workspaceId) });
+  const result = await store.charge(place.workspaceId, `node_run:${place.nodeRunId}`, fee.microCredits);
+  if (result.status === "insufficient") return "exhausted";
+  if (result.status === "unavailable") console.error("[usage] Redis did not answer: the node runs, the sweep settles the balance", result.error);
+  return "charged";
+}
+
+/** The fee's row of `usage_events` (`dedupe_key` = `node_run:<nodeRunId>`), written with the attempt that called the node. */
+export function insertNodeRunFee(sql: Sql, place: UsagePlace, fee: { microCredits: number; category: string }): Query {
+  return sql`
+    insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_credits, key_source, workflow_id, run_id, node_run_id, test, dedupe_key)
+    values (${uuidv7()}::uuid, ${place.workspaceId}::uuid, ${fee.category}, ${NODE_RUN_METER}, '', '', 1, ${fee.microCredits}::bigint, null,
+      ${place.workflowId}::uuid, ${place.runId}::uuid, ${place.nodeRunId}::uuid, false, ${`node_run:${place.nodeRunId}`})
+    on conflict (dedupe_key) do nothing`;
 }

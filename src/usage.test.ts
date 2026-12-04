@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { judgeCallbackBody, judgeNodeOutcome, judgePollOutcome, MAX_USAGE_LINES, readUsage } from "./logic";
-import { computeMicroCredits, findCreditRate, priceUsage, type CreditRate } from "./usage";
+import { chargeNodeRunFee, computeMicroCredits, findCreditRate, nodeRunFee, priceUsage, type CreditRate } from "./usage";
 
 const line = { meter: "llm.tokens_in", quantity: 1200, provider: "openai", model: "gpt-5-mini", key_source: "builtin" };
 
@@ -62,4 +62,13 @@ test("pricing: built-in key is charged, rounded up; own secret is 0; no rate is 
   );
   assert.equal(computeMicroCredits(3, 0.1), 1);
   assert.equal(computeMicroCredits(0.1 * 3, 10), 3);
+});
+
+test("node run fee: from the node_run rate; free in an editor test", async () => {
+  assert.deepEqual(nodeRunFee([rate("node_run", "*", "*", 1_000_000, "node_run")]), { microCredits: 1_000_000, category: "node_run" });
+  assert.deepEqual(nodeRunFee([]), { microCredits: 0, category: "node_run" });
+  const sql = (() => {
+    throw new Error("an editor test reads nothing");
+  }) as never;
+  assert.equal(await chargeNodeRunFee(sql, null, { workspaceId: "w", nodeRunId: "n", test: true }), "free");
 });

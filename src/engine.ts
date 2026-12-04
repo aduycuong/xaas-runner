@@ -49,7 +49,7 @@ import {
   type NodeVerdict,
 } from "./logic";
 import { RESOURCE_TOKEN_GRACE_MS, resourceToken } from "./resource-token";
-import { insertUsage, loadRates, priceUsage, settleCredits, type UsagePlace } from "./usage";
+import { chargeNodeRunFee, insertNodeRunFee, insertUsage, loadRates, nodeRunFee, priceUsage, settleCredits, type UsagePlace } from "./usage";
 import type { CreditRedis } from "./credit-store";
 
 export type { Sql };
@@ -688,23 +688,43 @@ async function settleAttempt(
   maxAttempts: number,
   verdict: NodeVerdict,
   stored: { request?: string; response?: string },
+  /** False when the node was not called (no credits for its fee): no node run fee is written. */
+  called = true,
 ): Promise<Settled> {
-  const { runId, node, skipRows } = scope;
   const request = stored.request ?? null;
   const response = stored.response ?? null;
   // What the attempt used is written with it, whatever its verdict: a failed call may still have cost something.
-  const usage = await usageOfAttempt(sql, scope, nodeRunId, attempt, verdict);
+  const usage = await usageOfAttempt(sql, scope, nodeRunId, attempt, verdict, called);
   const written = await settleVerdict(sql, scope, nodeRunId, attempt, maxAttempts, verdict, request, response, usage.rows);
   if (usage.lines.length) await settleCredits(sql, scope.env.redis, usage.place, usage.lines);
   return written();
 }
 
-/** The priced `usage` of an attempt, and its insert. Nothing when the node reported none. */
-async function usageOfAttempt(sql: Sql, scope: ActionScope, nodeRunId: string, attempt: number, verdict: NodeVerdict) {
+/**
+ * The rows of `usage_events` an attempt writes: the node run fee when the node was called (not in an editor test; kept
+ * once per node run), and the priced `usage` it reported.
+ */
+async function usageOfAttempt(sql: Sql, scope: ActionScope, nodeRunId: string, attempt: number, verdict: NodeVerdict, called: boolean) {
   const place: UsagePlace = { workspaceId: scope.run.workspace_id, workflowId: scope.run.workflow_id, runId: scope.runId, nodeRunId, attempt, test: scope.run.test !== null };
-  if (!verdict.usage?.length) return { place, lines: [], rows: [] };
-  const lines = priceUsage(await loadRates(sql), verdict.usage);
-  return { place, lines, rows: [insertUsage(sql, place, lines)] };
+  const rates = called && !place.test ? await loadRates(sql) : null;
+  const rows: Query[] = rates ? [insertNodeRunFee(sql, place, nodeRunFee(rates))] : [];
+  if (!verdict.usage?.length) return { place, lines: [], rows };
+  const lines = priceUsage(rates ?? (await loadRates(sql)), verdict.usage);
+  return { place, lines, rows: [...rows, insertUsage(sql, place, lines)] };
+}
+
+/** The verdict of a node run the workspace cannot pay the fee of: the node is not called, nothing to retry. */
+const CREDITS_EXHAUSTED: NodeVerdict = {
+  ok: false,
+  retryable: false,
+  httpStatus: null,
+  error: { code: "CREDITS_EXHAUSTED", message: "The workspace has no credits left, so this node was not run. Buy credits on the Usage tab of Workspace settings." },
+};
+
+/** Pays the node run fee before the node is called; the verdict to settle with when it cannot be paid. */
+async function payNodeRunFee(sql: Sql, scope: ActionScope, nodeRunId: string): Promise<NodeVerdict | null> {
+  const paid = await chargeNodeRunFee(sql, scope.env.redis, { workspaceId: scope.run.workspace_id, nodeRunId, test: scope.run.test !== null });
+  return paid === "exhausted" ? CREDITS_EXHAUSTED : null;
 }
 
 /** Writes the verdict (with `usageRows` in the same transaction); the returned function ends the step's work after it. */
@@ -1147,6 +1167,14 @@ export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nod
     }
   }
 
+  // After the cache: a hit pays nothing. Without credits for the fee the node is not called.
+  const unpaid = await payNodeRunFee(sql, scope, nodeRunId);
+  if (unpaid) {
+    const settled = await settleAttempt(sql, scope, nodeRunId, attempt, maxAttempts, unpaid, {}, false);
+    if (settled.kind === "ok") return afterNodeEnd(sql, scope, settled.end, settled.nodeOutput, options);
+    if (settled.kind === "ended") return settled.result;
+    throw new Error("A node run without credits is never retried.");
+  }
   const headers = headersFor(runId, nodeRunId, attempt);
   // The run token travels to the node only: `headers` (what `attempts.request` keeps) leaves it out.
   const token = await tokenFor(scope, version, nodeRunId, attempt, timeoutMs);
@@ -1283,6 +1311,9 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
       await renewClaim(sql, scope, version, row.node_run_id, lease());
     }
   }
+  // After the cache: a hit pays nothing. Without credits for the fee the node is not called.
+  const unpaid = await payNodeRunFee(sql, scope, row.node_run_id);
+  if (unpaid) return asyncAnswer(sql, scope, await settleAttempt(sql, scope, row.node_run_id, attempt, plan.maxAttempts, unpaid, {}, false), plan, attempt, options);
   // The job may run long after this call answers: its run token lasts the max wait too.
   const token = await tokenFor(scope, version, row.node_run_id, attempt, plan.timeoutMs + plan.maxWaitMs);
   const body: Record<string, unknown> = { ...envelope };
