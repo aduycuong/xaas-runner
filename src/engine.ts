@@ -49,6 +49,8 @@ import {
   type NodeVerdict,
 } from "./logic";
 import { RESOURCE_TOKEN_GRACE_MS, resourceToken } from "./resource-token";
+import { insertUsage, loadRates, priceUsage, settleCredits, type UsagePlace } from "./usage";
+import type { CreditRedis } from "./credit-store";
 
 export type { Sql };
 
@@ -170,6 +172,8 @@ export type ActionEnv = {
   resourceTokenSecret: string;
   /** Wakes the node runs waiting on a cache key (`notify` of Upstash). Best effort: they also look again on their own. */
   notifyCache(eventId: string): void;
+  /** Upstash Redis of the credit balance (`credit-store.ts`); null when not set up: usage is still written, the sweep settles it. */
+  redis: CreditRedis | null;
 };
 
 // ---------------------------------------------------------------------------
@@ -688,6 +692,35 @@ async function settleAttempt(
   const { runId, node, skipRows } = scope;
   const request = stored.request ?? null;
   const response = stored.response ?? null;
+  // What the attempt used is written with it, whatever its verdict: a failed call may still have cost something.
+  const usage = await usageOfAttempt(sql, scope, nodeRunId, attempt, verdict);
+  const written = await settleVerdict(sql, scope, nodeRunId, attempt, maxAttempts, verdict, request, response, usage.rows);
+  if (usage.lines.length) await settleCredits(sql, scope.env.redis, usage.place, usage.lines);
+  return written();
+}
+
+/** The priced `usage` of an attempt, and its insert. Nothing when the node reported none. */
+async function usageOfAttempt(sql: Sql, scope: ActionScope, nodeRunId: string, attempt: number, verdict: NodeVerdict) {
+  const place: UsagePlace = { workspaceId: scope.run.workspace_id, workflowId: scope.run.workflow_id, runId: scope.runId, nodeRunId, attempt, test: scope.run.test !== null };
+  if (!verdict.usage?.length) return { place, lines: [], rows: [] };
+  const lines = priceUsage(await loadRates(sql), verdict.usage);
+  return { place, lines, rows: [insertUsage(sql, place, lines)] };
+}
+
+/** Writes the verdict (with `usageRows` in the same transaction); the returned function ends the step's work after it. */
+async function settleVerdict(
+  sql: Sql,
+  scope: ActionScope,
+  nodeRunId: string,
+  attempt: number,
+  maxAttempts: number,
+  verdict: NodeVerdict,
+  request: string | null,
+  response: string | null,
+  usageRows: Query[],
+): Promise<() => Promise<Settled>> {
+  const { runId, node } = scope;
+  const skipRows = [...scope.skipRows, ...usageRows];
   if (verdict.ok) {
     const status: NodeStatus = attempt > 1 ? "warning" : "succeeded";
     const written = await sql.transaction([
@@ -701,7 +734,7 @@ async function settleAttempt(
     // The output went into the cache: wake the node runs waiting for it.
     const cached = written[skipRows.length + 1]?.[0]?.key;
     if (typeof cached === "string") scope.env.notifyCache(await cacheEventId(scope, cached));
-    return { kind: "ok", end: { id: node.id, status }, nodeOutput: verdict.output };
+    return async () => ({ kind: "ok", end: { id: node.id, status }, nodeOutput: verdict.output });
   }
   const error = json(verdict.error);
   const attemptRow = sql`
@@ -711,7 +744,7 @@ async function settleAttempt(
   const log = sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'warn', ${`Attempt ${attempt} failed: ${verdict.error.message}`})`;
   if (verdict.retryable && attempt < maxAttempts) {
     await sql.transaction([...skipRows, attemptRow, log]);
-    return { kind: "retry" };
+    return async () => ({ kind: "retry" });
   }
   if (node.data.settings.onError === "continue") {
     // The run goes on with this node's output as null.
@@ -721,10 +754,10 @@ async function settleAttempt(
       log,
       sql`update node_runs set status = 'warning', error = ${error}::jsonb, output = 'null'::jsonb, attempt_count = ${attempt}, finished_at = now() where id = ${nodeRunId}`,
     ]);
-    return { kind: "ok", end: { id: node.id, status: "warning" }, nodeOutput: null };
+    return async () => ({ kind: "ok", end: { id: node.id, status: "warning" }, nodeOutput: null });
   }
   await sql.transaction([...skipRows, attemptRow, log]);
-  return { kind: "ended", result: await finishAfterFailure(sql, scope, verdict.error, nodeRunId) };
+  return async () => ({ kind: "ended", result: await finishAfterFailure(sql, scope, verdict.error, nodeRunId) });
 }
 
 // ---------------------------------------------------------------------------

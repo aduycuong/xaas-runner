@@ -14,3 +14,6 @@ RUNNER_ADMIN_TOKEN=
 CALLBACK_SIGNING_KEY=
 # Signs the run tokens nodes show to xaas-resource-broker: the same value as the broker's.
 RESOURCE_TOKEN_SECRET=
+# Credit balance (milestone 32): the same Upstash Redis as the app. Unset: usage is still written, without the Redis balance.
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
