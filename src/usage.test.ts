@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { judgeCallbackBody, judgeNodeOutcome, judgePollOutcome, MAX_USAGE_LINES, readUsage } from "./logic";
-import { chargeNodeRunFee, computeMicroCredits, findCreditRate, nodeRunFee, priceUsage, type CreditRate } from "./usage";
+import { chargeNodeRunFee, computeMicroCredits, creditSettlements, findCreditRate, nodeRunFee, priceUsage, type CreditRate } from "./usage";
 
 const line = { meter: "llm.tokens_in", quantity: 1200, provider: "openai", model: "gpt-5-mini", key_source: "builtin" };
 
@@ -71,4 +71,25 @@ test("node run fee: from the node_run rate; free in an editor test", async () =>
     throw new Error("an editor test reads nothing");
   }) as never;
   assert.equal(await chargeNodeRunFee(sql, null, { workspaceId: "w", nodeRunId: "n", test: true }), "free");
+});
+
+test("settlements: the lines of one hold are one commit of their sum; lines without a hold are charged", () => {
+  const priced = (extra: Record<string, unknown>, seq: number, microCredits: number) =>
+    ({ ...line, key_source: "builtin" as const, seq, category: "ai_text", microCredits, priced: true, ...extra });
+  const place = { nodeRunId: "nr", attempt: 2 };
+  assert.deepEqual(
+    creditSettlements(place, [
+      priced({ hold_id: "h1" }, 0, 300),
+      priced({ hold_id: "h1", meter: "llm.tokens_out" }, 1, 700),
+      priced({ hold_id: "h2" }, 2, 0),
+      priced({}, 3, 50),
+      priced({}, 4, 0),
+      priced({ key_source: "workspace", hold_id: "h3" }, 5, 0),
+    ]),
+    [
+      { kind: "commit", holdId: "h1", microCredits: 1000 },
+      { kind: "commit", holdId: "h2", microCredits: 0 },
+      { kind: "charge", key: "nr:2:3", microCredits: 50 },
+    ],
+  );
 });
