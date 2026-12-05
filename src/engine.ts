@@ -14,6 +14,7 @@ import {
   graphSchema,
   evaluateIf,
   evaluateSwitch,
+  evaluateUntil,
   ExpressionError,
   loopGraph,
   loopOf,
@@ -22,9 +23,17 @@ import {
   planNext,
   resolveInputs,
   resolveValue,
+  roundGraph,
+  roundOf,
+  roundOutput,
+  untilOf,
+  untilOutput,
   validateGraph,
   type ActionNode,
   type ForEachNode,
+  type LoopNode,
+  type RoundRecord,
+  type UntilNode,
   type Graph,
   type GraphNode,
   type NodeStatus,
@@ -136,15 +145,26 @@ export function fromWire(wire: WireState): RunState {
 /** What one node ended as, sent back to the function body. `taken` is set for `if` / `switch`. */
 export type NodeEnd = { id: string; status: NodeStatus; taken?: string | null };
 
-/** Where a step works inside a For each loop: item `iteration` of For each `forEachId`. Null outside loops. */
-export type At = { forEachId: string; iteration: number } | null;
+/**
+ * Where a step works inside a loop: item `iteration` of the For each `loopId`, or round `iteration + 1` of the Loop
+ * `loopId`. Null outside loops.
+ */
+export type At = { loopId: string; iteration: number } | null;
+
+/** Result of the `loop:<id>` step: the Loop started its first round, or how it ended the run. */
+export type LoopStart = { kind: "rounds" } | { kind: "ended"; result: StepResult };
+
+/** Result of the `until:<id>#<i>` step: whether the round was met, and whether another round follows. */
+export type RoundCheck = { met: boolean; next: boolean };
 
 /** Result of the `each:<id>` step: how many items the loop runs, or how the For each ended the run. */
 export type ForEachStart = { kind: "items"; count: number } | { kind: "ended"; result: StepResult };
 
 /** The graph a step schedules on: the outer graph, or the graph of one item. */
 function scheduleGraph(graph: Graph, at: At): Graph {
-  return at ? loopGraph(graph, at.forEachId) : outerGraph(graph);
+  if (!at) return outerGraph(graph);
+  const container = graph.nodes.find((node) => node.id === at.loopId);
+  return container?.type === "loop" ? roundGraph(graph, at.loopId) : loopGraph(graph, at.loopId);
 }
 
 /** Result of a `node:<id>` or `flow:<n>` step. */
@@ -375,16 +395,25 @@ function itemsOf(nodeRuns: NodeRunRow[], forEachId: string): unknown[] {
   return Array.isArray(items) ? items : [];
 }
 
+/** The records an Until kept, round by round (its node runs with an iteration, written by `until:<id>#<i>`). */
+function historyOf(nodeRuns: NodeRunRow[], untilId: string): RoundRecord[] {
+  return nodeRuns
+    .filter((row) => row.node_id === untilId && row.iteration !== null)
+    .sort((a, b) => (a.iteration as number) - (b.iteration as number))
+    .map((row) => row.output as RoundRecord);
+}
+
 /**
  * Outputs a step reads. Outside loops: every node run outside loops. Inside item `at.iteration`, also the node runs of
- * that item, and the For each reads `{ item, index }`.
+ * that item, and the For each reads `{ item, index }`. Inside a round of a Loop, the node runs of that round; the Loop
+ * reads its own node run of the round, `{ round, previous, history }`, written when the round started.
  */
 function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: Record<string, unknown> = {}, at: At = null): { scope: Scope; outputs: Record<string, unknown> } {
   const outputs: Record<string, unknown> = {};
   for (const row of nodeRuns) if (row.iteration === null && ended(row)) outputs[row.node_id] = row.output;
   if (at) {
     for (const row of nodeRuns) if (row.iteration === at.iteration && ended(row)) outputs[row.node_id] = row.output;
-    outputs[at.forEachId] = { item: itemsOf(nodeRuns, at.forEachId)[at.iteration] ?? null, index: at.iteration };
+    if (!(at.loopId in outputs)) outputs[at.loopId] = { item: itemsOf(nodeRuns, at.loopId)[at.iteration] ?? null, index: at.iteration };
   }
   Object.assign(outputs, run.test?.outputs ?? {}, extra);
   return {
@@ -429,11 +458,11 @@ function labelOf(node: GraphNode): string | null {
   return ("label" in node.data && node.data.label) || null;
 }
 
-/** Rows of skipped nodes (`graph`: the whole graph). A For each skipped outside loops skips its loop too. */
+/** Rows of skipped nodes (`graph`: the whole graph). A For each (Loop) skipped outside loops skips its loop (round) too. */
 function rowsForSkipped(graph: Graph, ids: string[], iteration: number | null = null): Written[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const loop = loopOf(graph);
-  const all = iteration === null ? ids.flatMap((id) => [id, ...[...loop].filter(([, forEach]) => forEach === id).map(([member]) => member)]) : ids;
+  const inside = [...loopOf(graph), ...roundOf(graph)];
+  const all = iteration === null ? ids.flatMap((id) => [id, ...inside.filter(([, container]) => container === id).map(([member]) => member)]) : ids;
   return all.flatMap((id) => {
     const node = byId.get(id);
     return node && node.type !== "trigger" ? [{ id, type: node.type, label: labelOf(node), status: "skipped" as const, iteration }] : [];
@@ -462,12 +491,22 @@ function gatherFrom(graph: Graph, nodeRuns: NodeRunRow[], gatherId: string) {
 
 /**
  * Decides every built-in node that is ready, and the built-ins that become ready after them, without touching the
- * database. `graph` is the graph the step schedules on; `gather` gives the output of a gather Merge. A For each is not
- * decided here: it runs its own steps, like an action. Returns what to write and what to tell the function body.
+ * database. `graph` is the graph the step schedules on; `gather` gives the output of a gather Merge, `rounds` the records
+ * an Until kept. A For each or a Loop is not decided here: it runs its own steps, like an action. An Until (once its Loop
+ * is over) takes `done` when its last round was met, else `exhausted` and ends as `warning`. Returns what to write and
+ * what to tell the function body.
  */
-export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope, outputs: Record<string, unknown>, gather: (id: string) => unknown = () => null, iteration: number | null = null) {
+export async function decideBuiltIns(
+  graph: Graph,
+  state: RunState,
+  scope: Scope,
+  outputs: Record<string, unknown>,
+  gather: (id: string) => unknown = () => null,
+  iteration: number | null = null,
+  rounds: (id: string) => RoundRecord[] = () => [],
+) {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-  const runsItself = (node: GraphNode | undefined) => node?.type === "action" || node?.type === "for_each";
+  const runsItself = (node: GraphNode | undefined) => node?.type === "action" || node?.type === "for_each" || node?.type === "loop";
   const ends: NodeEnd[] = [];
   const writes: Written[] = [];
   const skipped: string[] = [];
@@ -479,6 +518,7 @@ export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope
     for (const node of builtIns) {
       let output: unknown;
       let taken: string | null | undefined;
+      let status: NodeStatus = "succeeded";
       if (node.type === "if") {
         taken = await evaluateIf(node, scope);
         output = { taken };
@@ -486,14 +526,19 @@ export async function decideBuiltIns(graph: Graph, state: RunState, scope: Scope
         taken = await evaluateSwitch(node, scope);
         output = { taken };
       } else {
-        output = node.type === "merge" && node.data.mode === "gather" ? gather(node.id) : mergeOutput(node.id, graph, state, outputs);
+        if (node.type === "until") {
+          const history = rounds(node.id);
+          output = untilOutput(history);
+          taken = history.at(-1)?.met ? "done" : "exhausted";
+          if (taken === "exhausted") status = "warning";
+        } else output = node.type === "merge" && node.data.mode === "gather" ? gather(node.id) : mergeOutput(node.id, graph, state, outputs);
         outputs[node.id] = output;
         scope.nodes[node.id] = { output };
       }
-      state.status.set(node.id, "succeeded");
+      state.status.set(node.id, status);
       if (taken !== undefined) state.taken.set(node.id, taken);
-      ends.push({ id: node.id, status: "succeeded", ...(taken !== undefined ? { taken } : {}) });
-      writes.push({ id: node.id, type: node.type, label: labelOf(node), status: "succeeded", output, iteration });
+      ends.push({ id: node.id, status, ...(taken !== undefined ? { taken } : {}) });
+      writes.push({ id: node.id, type: node.type, label: labelOf(node), status, output, iteration });
     }
   }
   throw new Error("Built-in nodes did not settle.");
@@ -512,11 +557,122 @@ export async function runBuiltIns(sql: Sql, runId: string, wire: WireState, pend
   const state = fromWire(wire);
   const iteration = at?.iteration ?? null;
   const { scope, outputs } = buildScope(read.run, runId, read.nodeRuns, {}, at);
-  const decided = await decideBuiltIns(scheduleGraph(graph, at), state, scope, outputs, (id) => gatherFrom(graph, read.nodeRuns, id), iteration);
+  const decided = await decideBuiltIns(scheduleGraph(graph, at), state, scope, outputs, (id) => gatherFrom(graph, read.nodeRuns, id), iteration, (id) => historyOf(read.nodeRuns, id));
   const rows = [...rowsForSkipped(graph, [...pendingSkips, ...decided.skipped], iteration), ...decided.writes];
   const queries = writeNodeRuns(sql, runId, rows);
   if (queries.length) await sql.transaction(queries);
   return { ends: decided.ends, finished: false };
+}
+
+// ---------------------------------------------------------------------------
+// Loop until
+// ---------------------------------------------------------------------------
+
+/** The Loop node `nodeId` of the run's graph and the Until that ends it. */
+function loopParts(graph: Graph, nodeId: string): { loop: LoopNode; until: UntilNode } {
+  const loop = graph.nodes.find((candidate): candidate is LoopNode => candidate.id === nodeId && candidate.type === "loop");
+  if (!loop) throw new Error(`Node "${nodeId}" is not a Loop of the workflow.`);
+  const untilId = untilOf(graph, nodeId);
+  const until = graph.nodes.find((candidate): candidate is UntilNode => candidate.id === untilId && candidate.type === "until");
+  if (!until) throw new Error(`Loop "${nodeId}" has no Until (the graph was valid at load time).`);
+  return { loop, until };
+}
+
+/**
+ * The `loop:<id>` step: records the Loop's node run (running) and its node run of round 1 (`{ round: 1, previous: null,
+ * history: [] }`, what the nodes of the round read as `nodes.<loop>.output`).
+ */
+export async function startLoop(sql: Sql, runId: string, nodeId: string, skips: string[]): Promise<LoopStart> {
+  const read = await readRun(sql, runId);
+  if (!read) return { kind: "ended", result: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
+  const { run, nodeRuns } = read;
+  const { graph } = graphOfRun(run.definition, run.test);
+  if (!graph) throw new Error("The definition was valid at load time.");
+  const { loop } = loopParts(graph, nodeId);
+  const label = loop.data.label ?? null;
+  const skipRows = writeNodeRuns(sql, runId, rowsForSkipped(graph, skips));
+
+  // The step ran again after its work was done.
+  if (nodeRuns.some((row) => row.node_id === nodeId && row.iteration === 0)) return { kind: "rounds" };
+  if (run.status === "failed" || run.status === "cancelled") {
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "loop", label, status: "cancelled" }])]);
+    return { kind: "ended", result: { ends: [{ id: nodeId, status: "cancelled" }], finished: true } };
+  }
+  await sql.transaction([
+    ...skipRows,
+    sql`insert into node_runs (id, run_id, node_id, iteration, node_type, label, status)
+        values (${uuidv7()}, ${runId}, ${nodeId}, null, 'loop', ${label}, 'running')
+        on conflict (run_id, node_id, iteration) do nothing`,
+    ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "loop", label, status: "succeeded", output: roundOutput(1, []), iteration: 0 }]),
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Loop "${label ?? nodeId}": round 1 of ${loop.data.maxRounds} at most`})`,
+  ]);
+  return { kind: "rounds" };
+}
+
+/**
+ * The `until:<until>#<i>` step, once round `i + 1` is done: the Until checks it with the scope of the round and records
+ * `{ round, met, result, reason }` (its node run of the round). A node of the round that failed (the Loop goes on:
+ * `onRoundError: next`) makes the round not met, with the error as the reason. When another round follows, also records
+ * the Loop's node run of that round.
+ */
+export async function checkRound(sql: Sql, runId: string, loopId: string, iteration: number): Promise<RoundCheck> {
+  const read = await readRun(sql, runId);
+  if (!read) return { met: false, next: false };
+  const { run, nodeRuns } = read;
+  const { graph } = graphOfRun(run.definition, run.test);
+  if (!graph) throw new Error("The definition was valid at load time.");
+  const { loop, until } = loopParts(graph, loopId);
+  const label = loop.data.label ?? loopId;
+  const max = loop.data.maxRounds;
+
+  // The step ran again after its work was done.
+  const kept = nodeRuns.find((row) => row.node_id === until.id && row.iteration === iteration);
+  if (kept) {
+    const met = (kept.output as RoundRecord | null)?.met === true;
+    return { met, next: !met && iteration + 1 < max };
+  }
+
+  const round = roundOf(graph);
+  const failed = nodeRuns.find((row) => row.iteration === iteration && row.status === "failed" && round.get(row.node_id) === loopId);
+  const record: RoundRecord = failed
+    ? { round: iteration + 1, met: false, result: null, reason: `"${failed.node_id}" failed: ${failed.error?.message ?? "the node failed."}` }
+    : await evaluateUntil(until, iteration + 1, buildScope(run, runId, nodeRuns, {}, { loopId, iteration }).scope);
+  const history = [...historyOf(nodeRuns, until.id).filter((r) => r.round < record.round), record];
+  const next = !record.met && iteration + 1 < max;
+  const reason = typeof record.reason === "string" ? record.reason : JSON.stringify(record.reason);
+  await sql.transaction([
+    ...writeNodeRuns(sql, runId, [
+      { id: until.id, type: "until", label: until.data.label ?? null, status: "succeeded", output: capped(record), iteration },
+      ...(next ? [{ id: loopId, type: "loop", label: loop.data.label ?? null, status: "succeeded" as const, output: roundOutput(iteration + 2, history), iteration: iteration + 1 }] : []),
+    ]),
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, ${record.met ? "info" : "warn"}, ${
+      record.met ? `Loop "${label}": round ${record.round} met` : `Loop "${label}": round ${record.round} not met: ${reason}${next ? ". Next round." : `. No round left of ${max}.`}`
+    })`,
+  ]);
+  return { met: record.met, next };
+}
+
+/**
+ * The `loop-end:<id>` step, once the last round is checked: the Loop ends (`{ rounds, met }`), and the Until that follows
+ * in the outer walk reads the records. Also tells how each node of the round did over all rounds (for realtime updates).
+ */
+export async function endLoop(sql: Sql, runId: string, nodeId: string): Promise<StepResult> {
+  const read = await readRun(sql, runId);
+  if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
+  const { graph } = graphOfRun(read.run.definition, read.run.test);
+  if (!graph) throw new Error("The definition was valid at load time.");
+  const { until } = loopParts(graph, nodeId);
+  const history = historyOf(read.nodeRuns, until.id);
+  const round = roundOf(graph);
+  const members = [...round].filter(([, loop]) => loop === nodeId).map(([member]) => member);
+  const rows = read.nodeRuns.filter((row) => row.iteration !== null && members.includes(row.node_id));
+  const output = { rounds: history.length, met: history.at(-1)?.met ?? false };
+  await sql`update node_runs set status = 'succeeded', output = ${json(output)}::jsonb, finished_at = now() where run_id = ${runId} and node_id = ${nodeId} and iteration is null`;
+  const memberEnds: NodeEnd[] = members.map((member) => {
+    const statuses = rows.filter((row) => row.node_id === member).map((row) => row.status);
+    return { id: member, status: statuses.includes("failed") ? "warning" : statuses.some((s) => s === "succeeded" || s === "warning") ? "succeeded" : "skipped" };
+  });
+  return { ends: [{ id: nodeId, status: "succeeded" }, ...memberEnds], finished: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -994,7 +1150,7 @@ async function afterNodeEnd(sql: Sql, scope: ActionScope, end: NodeEnd, nodeOutp
   const state = fromWire(options.wire);
   state.status.set(scope.node.id, end.status);
   const { scope: exprScope, outputs } = buildScope(scope.run, scope.runId, scope.nodeRuns, { [scope.node.id]: nodeOutput });
-  const decided = await decideBuiltIns(outerGraph(scope.graph), state, exprScope, outputs, (id) => gatherFrom(scope.graph, scope.nodeRuns, id));
+  const decided = await decideBuiltIns(outerGraph(scope.graph), state, exprScope, outputs, (id) => gatherFrom(scope.graph, scope.nodeRuns, id), null, (id) => historyOf(scope.nodeRuns, id));
   ends.push(...decided.ends);
   const rows = [...rowsForSkipped(scope.graph, decided.skipped), ...decided.writes];
   const queries = writeNodeRuns(sql, scope.runId, rows);
@@ -1457,7 +1613,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * A node failed for good: the run fails with it. Unless the node lets the run continue (`onError: continue`, output
- * null), or it runs for an item of a For each that goes on when an item fails: then only that item stops.
+ * null), or it runs for an item of a For each that goes on when an item fails (only that item stops), or in a round of a
+ * Loop that goes on when a round fails (the round is not met, the next one starts).
  */
 async function finishAfterFailure(sql: Sql, scope: ActionScope, error: StoredError, nodeRunId?: string): Promise<StepResult> {
   const { runId, node, at, iteration } = scope;
@@ -1467,8 +1624,15 @@ async function finishAfterFailure(sql: Sql, scope: ActionScope, error: StoredErr
     await sql.transaction(writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "warning", output: null, error, iteration }]));
     return { ends: [{ id: node.id, status: "warning" }], finished: false };
   }
-  const forEach = at ? scope.graph.nodes.find((candidate) => candidate.id === at.forEachId) : undefined;
-  if (forEach?.type === "for_each" && forEach.data.onItemError === "continue") {
+  const container = at ? scope.graph.nodes.find((candidate) => candidate.id === at.loopId) : undefined;
+  if (container?.type === "loop" && container.data.onRoundError === "next") {
+    await sql.transaction([
+      ...writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "failed", error, iteration }]),
+      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Round ${(iteration ?? 0) + 1} failed at "${label}": ${error.message}. The round is not met.`})`,
+    ]);
+    return { ends: [{ id: node.id, status: "failed" }], finished: false };
+  }
+  if (container?.type === "for_each" && container.data.onItemError === "continue") {
     await sql.transaction([
       ...writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "failed", error, iteration }]),
       sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Item ${iteration} failed at "${label}": ${error.message}. The other items go on.`})`,

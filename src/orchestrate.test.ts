@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decideBuiltIns, fromWire, type RunPlan, type StepResult } from "./engine";
-import { validateGraph, type Graph } from "./graph";
+import { outerGraph, validateGraph, type Graph } from "./graph";
 import { orchestrate, type Deps } from "./orchestrate";
 
 const action = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -23,7 +23,7 @@ function planOf(raw: unknown): Extract<RunPlan, { ok: true }> {
  * Fake steps: records their names, and lets a test decide which actions fail. Inside a For each loop an action is named
  * `<id>#<item>`; `failItems` fail only that item (the loop goes on), `fail` fails the run.
  */
-function harness(options: { fail?: string[]; failItems?: string[]; items?: number } = {}) {
+function harness(options: { fail?: string[]; failItems?: string[]; items?: number; metAt?: number; maxRounds?: number } = {}) {
   const log: string[] = [];
   const finished: { status: string; skips: string[] }[] = [];
   const itemSkips: string[] = [];
@@ -51,6 +51,16 @@ function harness(options: { fail?: string[]; failItems?: string[]; items?: numbe
     },
     async endForEach(id) {
       return { ends: [{ id, status: options.failItems?.length ? "warning" : "succeeded" }], finished: false };
+    },
+    async startLoop() {
+      return { kind: "rounds" };
+    },
+    async checkRound(_loopId, iteration) {
+      const met = iteration === options.metAt && !options.failItems?.some((key) => key.endsWith(`#${iteration}`));
+      return { met, next: !met && iteration + 1 < (options.maxRounds ?? 3) };
+    },
+    async endLoop(id) {
+      return { ends: [{ id, status: "succeeded" }], finished: false };
     },
     async finish(status, skips) {
       finished.push({ status, skips });
@@ -279,6 +289,87 @@ test("for each: an item runs a built-in in a flow step named for the item; a gra
   const deps: Deps = { ...h.deps, runBuiltIns: async (_wire, _skips, at) => ({ ends: at ? [{ id: "check", status: "succeeded", taken: at.iteration === 0 ? "true" : "false" }] : [], finished: false }) };
   await orchestrate(plan, deps);
   assert.deepEqual(h.log, ["each:each", "flow:each#0:0", "flow:each#1:0", "node:a#0", "flow:each#1:1", "each-end:each", "finish"]);
+});
+
+// ---------------------------------------------------------------------------
+// Loop until
+// ---------------------------------------------------------------------------
+
+/** trigger → loop (3 rounds) → write → review → until → done: publish / exhausted: notify */
+const posting = (onRoundError: "stop" | "next" = "stop") =>
+  planOf({
+    nodes: [
+      trigger,
+      { id: "loop", type: "loop", data: { maxRounds: 3, onRoundError } },
+      action("write"), action("review"),
+      { id: "until", type: "until", data: { until: "{{ nodes.review.output.ok }}", reason: "{{ nodes.review.output.notes }}" } },
+      action("publish"), action("notify"),
+    ],
+    edges: [edge("t", "loop"), edge("loop", "write", "round"), edge("write", "review"), edge("review", "until"), edge("until", "publish", "done"), edge("until", "notify", "exhausted")],
+  });
+
+/** The Until, decided in the outer flow once the Loop has ended: `done` when met, else `exhausted`. */
+const untilDecides = (met: boolean) => (wire: Parameters<Deps["runBuiltIns"]>[0]): StepResult =>
+  fromWire(wire).status.get("loop") && !fromWire(wire).status.get("until")
+    ? { ends: [{ id: "until", status: met ? "succeeded" : "warning", taken: met ? "done" : "exhausted" }], finished: false }
+    : { ends: [], finished: false };
+
+test("loop until: rounds run one after another, each checked by the Until, and stop at the first met round", async () => {
+  const h = harness({ metAt: 1 });
+  h.setDecide(untilDecides(true));
+  await orchestrate(posting(), h.deps);
+  assert.deepEqual(h.log, [
+    "loop:loop",
+    "node:write#0", "node:review#0", "until:until#0",
+    "node:write#1", "node:review#1", "until:until#1",
+    "loop-end:loop",
+    "flow:0",
+    "node:publish",
+    "finish",
+  ]);
+  assert.equal(h.finished[0].status, "succeeded");
+});
+
+test("loop until: no round met runs maxRounds rounds, then the Until leaves by exhausted", async () => {
+  const h = harness();
+  h.setDecide(untilDecides(false));
+  await orchestrate(posting(), h.deps);
+  assert.deepEqual(h.log.filter((name) => name.startsWith("until:")), ["until:until#0", "until:until#1", "until:until#2"]);
+  assert.ok(h.log.includes("node:notify") && !h.log.includes("node:publish"));
+  assert.equal(h.finished[0].status, "succeeded");
+});
+
+test("loop until: a failed node with onRoundError stop ends the run in that round", async () => {
+  const h = harness({ fail: ["write#1"], metAt: 2 });
+  await orchestrate(posting("stop"), h.deps);
+  assert.deepEqual(h.log, ["loop:loop", "node:write#0", "node:review#0", "until:until#0", "node:write#1"]);
+  assert.deepEqual(h.finished, []);
+});
+
+test("loop until: a failed node with onRoundError next skips the rest of the round and the next round runs", async () => {
+  const h = harness({ failItems: ["write#0"], metAt: 1 });
+  h.setDecide(untilDecides(true));
+  await orchestrate(posting("next"), h.deps);
+  assert.ok(!h.log.includes("node:review#0"));
+  assert.deepEqual(h.itemSkips, ["review#0"]);
+  assert.ok(h.log.includes("flow:loop#0:0"), "a flow step of the round records the skipped node");
+  assert.deepEqual(h.log.slice(-6), ["node:review#1", "until:until#1", "loop-end:loop", "flow:0", "node:publish", "finish"]);
+});
+
+test("loop until: the Until is a built-in that takes done or exhausted from the rounds; exhausted ends as warning", async () => {
+  const plan = posting();
+  const scope = { input: {}, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: {}, vars: {} };
+  const state = fromWire({ status: [["t", "succeeded"], ["loop", "succeeded"]], taken: [] });
+  const rounds = [
+    { round: 1, met: false, result: "a", reason: "short" },
+    { round: 2, met: false, result: "b", reason: "dull" },
+  ];
+  const outer = outerGraph(plan.graph);
+  const decided = await decideBuiltIns(outer, state, scope, {}, () => null, null, () => rounds);
+  assert.deepEqual(decided.ends, [{ id: "until", status: "warning", taken: "exhausted" }]);
+  assert.deepEqual(decided.writes[0].output, { met: false, rounds: 2, result: "b", history: rounds });
+  const met = await decideBuiltIns(outer, fromWire({ status: [["t", "succeeded"], ["loop", "succeeded"]], taken: [] }), scope, {}, () => null, null, () => [{ round: 1, met: true, result: "a", reason: null }]);
+  assert.deepEqual(met.ends, [{ id: "until", status: "succeeded", taken: "done" }]);
 });
 
 // ---------------------------------------------------------------------------

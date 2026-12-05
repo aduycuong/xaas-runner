@@ -8,6 +8,7 @@ import {
   emptyState,
   evaluateIf,
   evaluateSwitch,
+  evaluateUntil,
   ExpressionError,
   gatherOutput,
   itemStartState,
@@ -19,13 +20,20 @@ import {
   planNext,
   resolveInputs,
   resolveValue,
+  roundGraph,
+  roundOf,
+  roundOutput,
+  roundStartState,
   startState,
   templateParts,
+  untilOf,
+  untilOutput,
   validateGraph,
   variableNames,
   variableValue,
   type Graph,
   type NodeStatus,
+  type RoundRecord,
   type Scope,
 } from "./graph";
 
@@ -423,4 +431,101 @@ test("run: for each runs the loop once per item and the gather collects them in 
   assert.deepEqual(gathered.results[0], { echo: { page: "u0" } });
   assert.equal(gathered.results[1], null);
   assert.deepEqual((outputs.alert as { echo: { all: unknown[] } }).echo.all.length, 3);
+});
+
+const posting = (extra: { onRoundError?: string; maxRounds?: number } = {}) => ({
+  nodes: [
+    trigger(),
+    action("load"),
+    { id: "loop", type: "loop", data: { maxRounds: extra.maxRounds ?? 3, onRoundError: extra.onRoundError ?? "stop" } },
+    action("write", { why: { mode: "expr", value: '{{ nodes.loop.output.previous ? nodes.loop.output.previous.reason : "first" }}' }, round: { mode: "expr", value: "{{ nodes.loop.output.round }}" } }),
+    action("review", { text: { mode: "expr", value: "{{ nodes.write.output.echo.round }}" } }),
+    { id: "until", type: "until", data: { until: "{{ nodes.review.output.echo.text >= 2 }}", reason: '{{ "round " & nodes.loop.output.round & " too early" }}', result: "{{ nodes.write.output.echo.round }}" } },
+    action("publish", { text: { mode: "expr", value: "{{ nodes.until.output.result }}" } }),
+    action("editor", { all: { mode: "expr", value: "{{ nodes.until.output.history }}" } }),
+  ],
+  edges: [edge("t", "load"), edge("load", "loop"), edge("loop", "write", "round"), edge("write", "review"), edge("review", "until"), edge("until", "publish", "done"), edge("until", "editor", "exhausted")],
+});
+
+test("loop until: the round, the outer graph and the round graph", () => {
+  const { graph, issues } = validateGraph(posting());
+  assert.deepEqual(issues, []);
+  const g = graph as Graph;
+  assert.deepEqual(Object.fromEntries(roundOf(g)), { write: "loop", review: "loop" });
+  assert.equal(untilOf(g, "loop"), "until");
+  const outer = outerGraph(g);
+  assert.deepEqual(outer.nodes.map((n) => n.id), ["t", "load", "loop", "until", "publish", "editor"]);
+  assert.deepEqual(outer.edges.map((e) => `${e.source}:${e.sourceHandle}>${e.target}`), ["t:out>load", "load:out>loop", "loop:out>until", "until:done>publish", "until:exhausted>editor"]);
+  const inner = roundGraph(g, "loop");
+  assert.deepEqual(inner.nodes.map((n) => n.id), ["loop", "write", "review"]);
+  assert.deepEqual(planNext(inner, roundStartState("loop")).ready, ["write"]);
+  // The Until branches like an if: only the handle it took runs.
+  const state = startState(outer);
+  for (const id of ["load", "loop", "until"]) state.status.set(id, "succeeded");
+  state.taken.set("until", "exhausted");
+  assert.deepEqual(planNext(outer, state), { ready: ["editor"], skipped: ["publish"] });
+});
+
+test("loop until: validation", () => {
+  const messages = (raw: unknown) => validateGraph(raw).issues.map((i) => i.message).join("\n");
+  const base = posting() as { nodes: { id: string; type: string; data: Record<string, unknown> }[]; edges: ReturnType<typeof edge>[] };
+  // A Loop without an Until.
+  const open = { nodes: base.nodes.filter((n) => n.id !== "until" && n.id !== "publish" && n.id !== "editor"), edges: base.edges.slice(0, 4) };
+  assert.match(messages(open), /needs an Until/);
+  // An Until with no check, or fed from outside a round.
+  assert.match(messages({ ...base, nodes: base.nodes.map((n) => (n.id === "until" ? { ...n, data: { ...n.data, until: "" } } : n)) }), /needs a check/);
+  const lone = { nodes: [trigger(), action("a"), { id: "u", type: "until", data: { until: true } }], edges: [edge("t", "a"), edge("a", "u")] };
+  assert.match(messages(lone), /exactly one incoming edge, from a node of the Loop's round/);
+  // An edge into the round from outside.
+  assert.match(messages({ ...base, edges: [...base.edges, edge("load", "review")] }), /once per round of "loop": it can only get edges/);
+  // Reading a node of the round after the loop; the Until reads it.
+  const late = { ...base, nodes: base.nodes.map((n) => (n.id === "publish" ? action("publish", { x: { mode: "expr", value: "{{ nodes.write.output }}" } }) : n)) };
+  assert.match(messages(late), /runs once per round: read the last round from the Until/);
+  // A Loop inside a round, and inside a For each.
+  const nested = {
+    nodes: [trigger(), { id: "outer", type: "loop", data: {} }, { id: "inner", type: "loop", data: {} }, action("a"), { id: "u1", type: "until", data: { until: true } }],
+    edges: [edge("t", "outer"), edge("outer", "inner", "round"), edge("inner", "a", "round"), edge("a", "u1")],
+  };
+  assert.match(messages(nested), /a loop inside a Loop is not supported/);
+  const inEach = {
+    nodes: [trigger(), { id: "each", type: "for_each", data: { items: [1] } }, { id: "lp", type: "loop", data: {} }, action("a"), { id: "u", type: "until", data: { until: true } }],
+    edges: [edge("t", "each"), edge("each", "lp", "each"), edge("lp", "a", "round"), edge("a", "u")],
+  };
+  assert.match(messages(inEach), /a Loop inside a For each is not supported/);
+  // Settings are checked by the schema.
+  assert.equal(validateGraph({ ...base, nodes: base.nodes.map((n) => (n.id === "loop" ? { ...n, data: { maxRounds: 50 } } : n)) }).graph, null);
+});
+
+test("run: loop until runs rounds one after another, each reading why the one before was not met", async () => {
+  const { graph } = validateGraph(posting());
+  const g = graph as Graph;
+  const scopeOf = (nodes: Record<string, unknown>): Scope => ({ input: {}, trigger: {}, run: { id: "r", no: 1, env: "production" }, nodes: Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, { output: v }])), vars: {} });
+  const until = g.nodes.find((n) => n.id === "until")! as Extract<Graph["nodes"][number], { type: "until" }>;
+  const history: RoundRecord[] = [];
+  const rounds: Record<string, unknown>[] = [];
+  for (let r = 1; r <= 3; r++) {
+    const mine: Record<string, unknown> = { loop: roundOutput(r, history) };
+    const state = roundStartState("loop");
+    const inner = roundGraph(g, "loop");
+    for (let k = 0; k < 10; k++) {
+      const next = planNext(inner, state).ready;
+      if (!next.length) break;
+      for (const id of next) {
+        const a = g.nodes.find((x) => x.id === id)!;
+        if (a.type === "action") mine[id] = { echo: await resolveInputs(a.data.inputs, scopeOf(mine)) };
+        state.status.set(id, "succeeded");
+      }
+    }
+    rounds.push(mine);
+    const record = await evaluateUntil(until, r, scopeOf(mine));
+    history.push(record);
+    if (record.met) break;
+  }
+  assert.equal(history.length, 2, "met in round 2");
+  assert.deepEqual(history[0], { round: 1, met: false, result: 1, reason: "round 1 too early" });
+  assert.deepEqual(history[1], { round: 2, met: true, result: 2, reason: null });
+  assert.deepEqual((rounds[1].write as { echo: unknown }).echo, { why: "round 1 too early", round: 2 }, "round 2 reads why round 1 was not met");
+  assert.deepEqual(roundOutput(1, history), { round: 1, previous: null, history: [] });
+  assert.deepEqual(untilOutput(history), { met: true, rounds: 2, result: 2, history });
+  assert.deepEqual(untilOutput([]), { met: false, rounds: 0, result: null, history: [] });
 });
