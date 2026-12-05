@@ -63,24 +63,44 @@ async function ledgerBalance(sql: Sql, workspaceId: string): Promise<number> {
   return Number(row?.balance ?? 0);
 }
 
+/** What one answer takes from the Redis balance: a hold settled at its lines' cost, or a charge without a hold. */
+export type CreditSettlement = { kind: "commit"; holdId: string; microCredits: number } | { kind: "charge"; key: string; microCredits: number };
+
 /**
- * Takes the credits of what was just written from the Redis balance: a line with a hold settles it at the actual cost,
- * a line without one is charged at once (forced: the call already happened). Never throws: what fails here is only
- * logged, the reconcile sweep fixes the balance from `usage_events`.
+ * The settlements of an answer's built-in-key lines. Lines of one hold (`llm.tokens_in` and `llm.tokens_out` of a
+ * call) are summed into one commit: a hold settles once, a second commit would find it gone. A hold whose lines cost
+ * 0 is still committed, which gives its credits back. A line without a hold is a forced charge of its own.
+ */
+export function creditSettlements(place: Pick<UsagePlace, "nodeRunId" | "attempt">, lines: readonly PricedUsage[]): CreditSettlement[] {
+  const holds = new Map<string, number>();
+  const charges: CreditSettlement[] = [];
+  for (const line of lines) {
+    if (line.key_source !== "builtin") continue;
+    if (line.hold_id) holds.set(line.hold_id, (holds.get(line.hold_id) ?? 0) + line.microCredits);
+    else if (line.microCredits > 0) charges.push({ kind: "charge", key: `${place.nodeRunId}:${place.attempt}:${line.seq}`, microCredits: line.microCredits });
+  }
+  return [...[...holds].map(([holdId, microCredits]) => ({ kind: "commit" as const, holdId, microCredits })), ...charges];
+}
+
+/**
+ * Takes the credits of what was just written from the Redis balance (`creditSettlements`): a hold is settled at the
+ * actual cost, a line without one is charged at once (forced: the call already happened). Never throws: what fails
+ * here is only logged, the reconcile sweep fixes the balance from `usage_events`.
  */
 export async function settleCredits(sql: Sql, redis: CreditRedis | null, place: UsagePlace, lines: readonly PricedUsage[]): Promise<void> {
   for (const line of lines) if (!line.priced) console.error(`[usage] no credit rate for meter "${line.meter}" (${line.provider || "*"} / ${line.model || "*"}): recorded at 0 credits`);
-  const billed = lines.filter((line) => line.key_source === "builtin" && (line.microCredits > 0 || line.hold_id));
-  if (!billed.length) return;
+  const settlements = creditSettlements(place, lines);
+  if (!settlements.length) return;
   if (!redis) {
     console.error("[usage] UPSTASH_REDIS_REST_URL / TOKEN are not set: the balance is settled by the reconcile sweep");
     return;
   }
   const store = createCreditStore(redis, { loadBalance: (workspaceId) => ledgerBalance(sql, workspaceId) });
-  for (const line of billed) {
-    const result = line.hold_id
-      ? await store.commit(place.workspaceId, line.hold_id, line.microCredits)
-      : await store.charge(place.workspaceId, `${place.nodeRunId}:${place.attempt}:${line.seq}`, line.microCredits, { force: true });
+  for (const settlement of settlements) {
+    const result =
+      settlement.kind === "commit"
+        ? await store.commit(place.workspaceId, settlement.holdId, settlement.microCredits)
+        : await store.charge(place.workspaceId, settlement.key, settlement.microCredits, { force: true });
     if (result.status === "unavailable") console.error("[usage] Redis did not answer: the balance is settled by the reconcile sweep", result.error);
   }
 }
