@@ -121,7 +121,7 @@ const mergeNode = z.object({
   id: nodeIdSchema,
   type: z.literal("merge"),
   position: positionSchema,
-  /** `gather` ends a For each loop: it runs once, with the output of its incoming node for every item. */
+  /** `gather` ends the per-item branch of a For each: it runs once, with the output of its incoming node for every item. */
   data: z.object({ label: z.string().optional(), mode: z.enum(["all", "first", "gather"]).default("all") }).default({ mode: "all" }),
 });
 
@@ -603,14 +603,14 @@ function expressionsOf(node: GraphNode): unknown[] {
 }
 
 // ---------------------------------------------------------------------------
-// For each loops
+// For each: the per-item branch
 // ---------------------------------------------------------------------------
 
 const isGather = (node: GraphNode | undefined): boolean => node?.type === "merge" && node.data.mode === "gather";
 
 /**
- * The loop of every For each: each node reached from its `each` output, up to (not including) a Merge in `gather`
- * mode, mapped to the id of the For each. These nodes run once per item. Without a gather the loop runs to the end.
+ * The per-item branch of every For each: each node reached from its `each` output, up to (not including) a Merge in
+ * `gather` mode, mapped to the id of the For each. These nodes run once per item. Without a gather the branch runs to the end.
  */
 export function loopOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, string> {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -639,7 +639,7 @@ export function outerGraph(graph: Graph): Graph {
   const edges: GraphEdge[] = [];
   for (const edge of graph.edges) {
     if (inside(edge.target) || edge.sourceHandle === "each" || edge.sourceHandle === "round") continue;
-    // From a For each loop into its gather, or from a round into its Until: from the For each / Loop, once it has ended.
+    // From a per-item branch into its gather, or from a round into its Until: from the For each / Loop, once it has ended.
     const container = loop.get(edge.source) ?? round.get(edge.source);
     if (container) edges.push({ ...edge, source: container, sourceHandle: "out" });
     else edges.push(edge);
@@ -779,24 +779,24 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
     }
     if (node.type === "merge" && node.data.mode === "gather") {
       const from = ins[0] && (loop.get(ins[0].source) ?? (ins[0].sourceHandle === "each" ? ins[0].source : undefined));
-      if (ins.length !== 1 || !from) add(node.id, "nodes", `Merge "${node.id}" gathers items: it needs exactly one incoming edge, from a node of a For each loop.`);
+      if (ins.length !== 1 || !from) add(node.id, "nodes", `Merge "${node.id}" gathers items: it needs exactly one incoming edge, from a node of the per-item branch of a For each.`);
     }
     if (node.type === "for_each" && loop.has(node.id)) {
-      add(node.id, "nodes", `For each "${node.id}" is inside the loop of "${loop.get(node.id)}": a For each inside a For each is not supported yet.`);
+      add(node.id, "nodes", `For each "${node.id}" runs per item of For each "${loop.get(node.id)}": a For each inside a For each is not supported yet.`);
     }
     const forEach = loop.get(node.id);
     if (forEach && ins.some((edge) => loop.get(edge.source) !== forEach && !(edge.source === forEach && edge.sourceHandle === "each"))) {
-      add(node.id, "edges", `Node "${node.id}" runs once per item of "${forEach}": it can only get edges from nodes of that loop.`);
+      add(node.id, "edges", `Node "${node.id}" runs once per item of "${forEach}": it can only get edges from that For each and its per-item branch.`);
     }
     // Loop until: a Loop needs an Until; an Until has one edge in, from a round; no loop inside another.
     if (node.type === "loop" && !untilFor.get(node.id)) {
       add(node.id, "nodes", `Loop "${node.id}" needs an Until: connect the last node of its round to an Until node.`);
     }
     if (node.type === "loop" && loop.has(node.id)) {
-      add(node.id, "nodes", `Loop "${node.id}" is inside the loop of "${loop.get(node.id)}": a Loop inside a For each is not supported yet.`);
+      add(node.id, "nodes", `Loop "${node.id}" runs per item of For each "${loop.get(node.id)}": a Loop inside a For each is not supported yet.`);
     }
     if ((node.type === "loop" || node.type === "for_each") && round.has(node.id)) {
-      add(node.id, "nodes", `"${node.id}" is inside the round of Loop "${round.get(node.id)}": a loop inside a Loop is not supported yet.`);
+      add(node.id, "nodes", `"${node.id}" is inside the round of Loop "${round.get(node.id)}": a For each or Loop inside a Loop is not supported yet.`);
     }
     if (node.type === "until") {
       const from = ins[0] && round.get(ins[0].source);

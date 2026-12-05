@@ -369,7 +369,7 @@ test("for each: validation", () => {
   const messages = (raw: unknown) => validateGraph(raw).issues.map((i) => i.message).join("\n");
   const base = looping() as { nodes: { id: string; type: string; data: Record<string, unknown> }[]; edges: ReturnType<typeof edge>[] };
   // An edge into the loop from outside.
-  assert.match(messages({ ...base, edges: [...base.edges, edge("list", "diff")] }), /can only get edges from nodes of that loop/);
+  assert.match(messages({ ...base, edges: [...base.edges, edge("list", "diff")] }), /can only get edges from that For each and its per-item branch/);
   // Reading a loop node after the gather.
   const late = { ...base, nodes: base.nodes.map((n) => (n.id === "alert" ? action("alert", { x: { mode: "expr", value: "{{ nodes.diff.output }}" } }) : n)) };
   assert.match(messages(late), /runs once per item: read its results from the Merge/);
@@ -486,7 +486,7 @@ test("loop until: validation", () => {
     nodes: [trigger(), { id: "outer", type: "loop", data: {} }, { id: "inner", type: "loop", data: {} }, action("a"), { id: "u1", type: "until", data: { until: true } }],
     edges: [edge("t", "outer"), edge("outer", "inner", "round"), edge("inner", "a", "round"), edge("a", "u1")],
   };
-  assert.match(messages(nested), /a loop inside a Loop is not supported/);
+  assert.match(messages(nested), /a For each or Loop inside a Loop is not supported/);
   const inEach = {
     nodes: [trigger(), { id: "each", type: "for_each", data: { items: [1] } }, { id: "lp", type: "loop", data: {} }, action("a"), { id: "u", type: "until", data: { until: true } }],
     edges: [edge("t", "each"), edge("each", "lp", "each"), edge("lp", "a", "round"), edge("a", "u")],
