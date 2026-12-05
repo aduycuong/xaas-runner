@@ -2,8 +2,24 @@
 // without either. Upstash runs this body again from the top for every step, so everything here
 // must give the same answer each time: no clock, no database, only what the steps returned.
 
-import { itemStartState, loopGraph, outerGraph, planNext, startState, type Graph, type NodeStatus, type RunState, type StoredError } from "./graph";
-import { ASYNC_STEP, isCacheWait, toWire, type ActionStep, type At, type AsyncPlan, type AsyncStep, type ForEachStart, type NodeEnd, type PlanNode, type RunPlan, type StepResult, type WireState } from "./engine";
+import { itemStartState, loopGraph, outerGraph, planNext, roundGraph, startState, untilOf, type Graph, type NodeStatus, type RunState, type StoredError } from "./graph";
+import {
+  ASYNC_STEP,
+  isCacheWait,
+  toWire,
+  type ActionStep,
+  type At,
+  type AsyncPlan,
+  type AsyncStep,
+  type ForEachStart,
+  type LoopStart,
+  type NodeEnd,
+  type PlanNode,
+  type RoundCheck,
+  type RunPlan,
+  type StepResult,
+  type WireState,
+} from "./engine";
 import { nextPollWait } from "./limits";
 
 export type StepOptions = { wire: WireState; solo: boolean; skips: string[]; at?: At };
@@ -18,6 +34,12 @@ export type Deps = {
   startForEach(nodeId: string, skips: string[]): Promise<ForEachStart>;
   /** `each-end:<id>`: ends a For each once every item is done. */
   endForEach(nodeId: string): Promise<StepResult>;
+  /** `loop:<id>`: starts a Loop and its first round. */
+  startLoop(nodeId: string, skips: string[]): Promise<LoopStart>;
+  /** `until:<until>#<i>`: the Until checks round `i + 1` of the Loop `loopId`. */
+  checkRound(loopId: string, iteration: number): Promise<RoundCheck>;
+  /** `loop-end:<id>`: ends a Loop once its last round is checked. */
+  endLoop(nodeId: string): Promise<StepResult>;
   finish(status: "succeeded" | "failed", skips: string[], error?: StoredError): Promise<void>;
   /** `context.sleep` of Upstash: no Worker runs while it waits. */
   sleep(name: string, ms: number): Promise<void>;
@@ -35,7 +57,7 @@ export type Deps = {
  * A failure that may be retried sleeps (`backoff:<id>:<n>`) before the next attempt.
  */
 async function runAsyncNode(deps: Deps, id: string, plan: AsyncPlan, first: StepOptions): Promise<StepResult> {
-  // Inside a For each loop every step name carries the item: `node:<id>#<i>:<n>`.
+  // Inside a For each loop (a round of a Loop) every step name carries the item (round − 1): `node:<id>#<i>:<n>`.
   const name = first.at ? `${id}#${first.at.iteration}` : id;
   for (let attempt = 1; ; attempt++) {
     // Skipped nodes are recorded by the first step only.
@@ -102,13 +124,13 @@ async function runAction(deps: Deps, plan: RunPlanOk, id: string, options: StepO
 }
 
 /**
- * One item of a For each: the waves of its loop, with steps named for the item (`node:<id>#<i>`,
- * `flow:<forEach>#<i>:<n>`). Ends when nothing more is ready for the item, or when a step ended the run.
+ * One item of a For each, or one round of a Loop (`loopId`): the waves of its loop, with steps named for the item
+ * (`node:<id>#<i>`, `flow:<loop>#<i>:<n>`). Ends when nothing more is ready for the item, or when a step ended the run.
  */
-async function runItem(deps: Deps, plan: RunPlanOk, inner: Graph, forEachId: string, iteration: number): Promise<StepResult> {
-  const at: At = { forEachId, iteration };
+async function runItem(deps: Deps, plan: RunPlanOk, inner: Graph, loopId: string, iteration: number): Promise<StepResult> {
+  const at: At = { loopId, iteration };
   const byId = new Map(inner.nodes.map((node) => [node.id, node]));
-  const state = itemStartState(forEachId);
+  const state = itemStartState(loopId);
   let pendingSkips: string[] = [];
   let flows = 0;
   for (;;) {
@@ -119,7 +141,7 @@ async function runItem(deps: Deps, plan: RunPlanOk, inner: Graph, forEachId: str
     if (builtIns.length || (next.ready.length === 0 && pendingSkips.length)) {
       const skips = pendingSkips;
       pendingSkips = [];
-      const result = await deps.step(`flow:${forEachId}#${iteration}:${flows++}`, () => deps.runBuiltIns(toWire(state), skips, at));
+      const result = await deps.step(`flow:${loopId}#${iteration}:${flows++}`, () => deps.runBuiltIns(toWire(state), skips, at));
       apply(state, result.ends);
       if (result.finished) return result;
       continue;
@@ -156,6 +178,27 @@ async function runForEach(deps: Deps, plan: RunPlanOk, id: string, skips: string
   return deps.step(`each-end:${id}`, () => deps.endForEach(id));
 }
 
+/**
+ * A Loop: `loop:<id>` starts it, then its rounds run one after another (`node:<id>#<i>` …, as an item of a For each),
+ * each checked by `until:<until>#<i>`, until a round is met or `maxRounds` is reached; `loop-end:<id>` ends it.
+ */
+async function runLoop(deps: Deps, plan: RunPlanOk, id: string, skips: string[]): Promise<StepResult> {
+  const node = plan.graph.nodes.find((candidate) => candidate.id === id);
+  if (node?.type !== "loop") throw new Error(`Node "${id}" is not a Loop.`);
+  const until = untilOf(plan.graph, id);
+  if (!until) throw new Error(`Loop "${id}" has no Until.`);
+  const started = await deps.step(`loop:${id}`, () => deps.startLoop(id, skips));
+  if (started.kind === "ended") return started.result;
+  const inner = roundGraph(plan.graph, id);
+  for (let iteration = 0; iteration < node.data.maxRounds; iteration++) {
+    const result = await runItem(deps, plan, inner, id, iteration);
+    if (result.finished || result.failed) return { ends: [], finished: true, failed: result.failed };
+    const check = await deps.step(`until:${until}#${iteration}`, () => deps.checkRound(id, iteration));
+    if (!check.next) break;
+  }
+  return deps.step(`loop-end:${id}`, () => deps.endLoop(id));
+}
+
 /** Walks the graph wave by wave. Returns the names of the steps it ran (handy in tests). */
 export async function orchestrate(plan: RunPlanOk | { ok: false; error: StoredError }, deps: Deps): Promise<void> {
   if (!plan.ok) {
@@ -163,7 +206,7 @@ export async function orchestrate(plan: RunPlanOk | { ok: false; error: StoredEr
     return;
   }
 
-  // Outside loops the run walks the outer graph: a For each stands for its whole loop.
+  // Outside loops the run walks the outer graph: a For each (a Loop) stands for its whole loop (all its rounds).
   const graph: Graph = outerGraph(plan.graph);
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const state = startState(graph);
@@ -171,7 +214,7 @@ export async function orchestrate(plan: RunPlanOk | { ok: false; error: StoredEr
   let flows = 0;
   let finished = false;
   let failed: StoredError | undefined;
-  const runsItself = (id: string) => byId.get(id)?.type === "action" || byId.get(id)?.type === "for_each";
+  const runsItself = (id: string) => ["action", "for_each", "loop"].includes(byId.get(id)?.type ?? "");
 
   while (!finished) {
     const next = planNext(graph, state);
@@ -198,6 +241,7 @@ export async function orchestrate(plan: RunPlanOk | { ok: false; error: StoredEr
       actions.map((id, index) => {
         const mine = index === 0 ? skips : [];
         if (byId.get(id)?.type === "for_each") return runForEach(deps, plan, id, mine);
+        if (byId.get(id)?.type === "loop") return runLoop(deps, plan, id, mine);
         return runAction(deps, plan, id, { wire, solo, skips: mine });
       }),
     );

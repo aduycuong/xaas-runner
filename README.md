@@ -125,6 +125,7 @@ Tên và thứ tự các step (`load`, `node:<id>`, `finish`) là giao kèo vớ
 - Được phép deploy thẳng: sửa logic bên trong một step, thêm route, thêm binding.
 - Đổi tên, bỏ hoặc đổi thứ tự step: thêm route mới (`/run/v5`), giữ `/run/v4` cho tới khi các run cũ chạy hết, và đổi `RUNNER_ROUTE` trong ingress.
 - For each (cột mốc 23) thêm step mới mà không đổi step cũ: `each:<id>`, các step của item có hậu tố `#<i>` (`node:<id>#<i>`, `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) và `each-end:<id>`. Đồ thị không có For each chạy đúng các step như trước, nên vẫn là `/run/v4`. Runner này cần cột `node_runs.iteration` và unique `(run_id, node_id, iteration)`: migrate trước khi deploy.
+- Loop until (cột mốc 33) cũng chỉ thêm step: `loop:<id>`, các step của vòng có hậu tố `#<vòng − 1>` như item của For each (`node:<id>#<i>`, `flow:<loop>#<i>:<n>`, …), `until:<until>#<i>` sau mỗi vòng (tính điều kiện, ghi bản ghi của vòng và output của Loop cho vòng sau) và `loop-end:<id>`. Các vòng chạy lần lượt; Until rẽ `done` / `exhausted` trong step flow của đồ thị ngoài. Vẫn là `/run/v4`, không cần migrate.
 
 ### Quay lại bản trước và xem log
 

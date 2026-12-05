@@ -6,9 +6,12 @@ import { connect, databaseUrl, type Sql } from "./db";
 import {
   claimCall,
   completeAsyncAttempt,
+  checkRound,
   endForEach,
+  endLoop,
   executeAction,
   startForEach,
+  startLoop,
   failRun,
   finishWithSkips,
   loadRun,
@@ -165,6 +168,21 @@ function runDeps(env: Bindings, { sql, rt, runId, plan, callNode, waitUntil }: R
     },
     endForEach: async (nodeId) => {
       const result = await endForEach(sql, runId, nodeId);
+      ended(result.ends);
+      return result;
+    },
+    // A Loop and the nodes of its round have one realtime status for all rounds: running from `loop:`, set by `loop-end:`.
+    startLoop: async (nodeId, skips) => {
+      events?.nodeRunning(nodeId);
+      nodeStarted();
+      skipped(skips);
+      const started = await startLoop(sql, runId, nodeId, skips);
+      if (started.kind === "ended") ended(started.result.ends);
+      return started;
+    },
+    checkRound: (loopId, iteration) => checkRound(sql, runId, loopId, iteration),
+    endLoop: async (nodeId) => {
+      const result = await endLoop(sql, runId, nodeId);
       ended(result.ends);
       return result;
     },
