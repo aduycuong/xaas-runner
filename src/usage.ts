@@ -47,11 +47,19 @@ export function insertUsage(sql: Sql, place: UsagePlace, lines: readonly PricedU
     on conflict (dedupe_key) do nothing`;
 }
 
-/** Credits added − credits used, from Postgres: the balance Redis starts from. */
+/**
+ * Credits added − credits used, from Postgres: the balance Redis starts from. Read as the app's `getCreditBalance`
+ * does: the closed sums of `credit_balances` plus the `credit_entries` and `usage_events` rows after its `through_id`.
+ */
 async function ledgerBalance(sql: Sql, workspaceId: string): Promise<number> {
   const [row] = await sql`
-    select coalesce((select sum(micro_credits) from credit_entries where workspace_id = ${workspaceId}::uuid), 0)
-         - coalesce((select sum(micro_credits) from usage_events where workspace_id = ${workspaceId}::uuid), 0) as balance`;
+    select coalesce(b.added_micro_credits, 0) - coalesce(b.used_micro_credits, 0)
+      + coalesce((select sum(c.micro_credits) from credit_entries c
+          where c.workspace_id = w.id and c.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0)
+      - coalesce((select sum(u.micro_credits) from usage_events u
+          where u.workspace_id = w.id and u.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0) as balance
+    from (select ${workspaceId}::uuid as id) w
+    left join credit_balances b on b.workspace_id = w.id`;
   return Number(row?.balance ?? 0);
 }
 
