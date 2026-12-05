@@ -3,15 +3,15 @@
 // Postgres is the source of truth: when Redis cannot be reached the use is still written, and the reconcile sweep
 // brings the balance in line.
 
-import { computeMicroCredits, findCreditRate, loadRates, type CreditRate } from "./credit-rates";
+import { computeMicroUsd, findCreditRate, loadRates, type CreditRate } from "./credit-rates";
 import { createCreditStore, type CreditRedis } from "./credit-store";
 import type { Query, Sql } from "./db";
 import { type NodeUsage, uuidv7 } from "./logic";
 
 /** A line of usage with its price: what goes into `usage_events`. */
-export type PricedUsage = NodeUsage & { seq: number; category: string; microCredits: number; priced: boolean };
+export type PricedUsage = NodeUsage & { seq: number; category: string; microUsd: number; priced: boolean };
 
-export { computeMicroCredits, findCreditRate, loadRates, type CreditRate } from "./credit-rates";
+export { computeMicroUsd, findCreditRate, loadRates, type CreditRate } from "./credit-rates";
 
 /**
  * Prices each line. The workspace's own secret costs 0 credits (the provider bills the workspace); the category still
@@ -21,8 +21,8 @@ export { computeMicroCredits, findCreditRate, loadRates, type CreditRate } from 
 export function priceUsage(rates: readonly CreditRate[], lines: readonly NodeUsage[], at = Date.now()): PricedUsage[] {
   return lines.map((line, seq) => {
     const rate = findCreditRate(rates, line, at);
-    const microCredits = rate && line.key_source === "builtin" ? computeMicroCredits(line.quantity, rate.microCreditsPerUnit) : 0;
-    return { ...line, seq, category: rate?.category ?? "other", microCredits, priced: rate !== null };
+    const microUsd = rate && line.key_source === "builtin" ? computeMicroUsd(line.quantity, rate.microUsdPerUnit) : 0;
+    return { ...line, seq, category: rate?.category ?? "other", microUsd, priced: rate !== null };
   });
 }
 
@@ -35,14 +35,14 @@ export type UsagePlace = { workspaceId: string; workflowId: string; runId: strin
  */
 export function insertUsage(sql: Sql, place: UsagePlace, lines: readonly PricedUsage[]): Query {
   return sql`
-    insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_credits, key_source, workflow_id, run_id, node_run_id, attempt_id, test, dedupe_key)
-    select u.id, ${place.workspaceId}::uuid, u.category, u.meter, u.provider, u.model, u.quantity, u.micro_credits, u.key_source,
+    insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_usd, key_source, workflow_id, run_id, node_run_id, attempt_id, test, dedupe_key)
+    select u.id, ${place.workspaceId}::uuid, u.category, u.meter, u.provider, u.model, u.quantity, u.micro_usd, u.key_source,
       ${place.workflowId}::uuid, ${place.runId}::uuid, ${place.nodeRunId}::uuid, a.id, ${place.test}::boolean, a.id::text || ':' || u.seq
     from attempts a
     cross join unnest(${lines.map(() => uuidv7())}::uuid[], ${lines.map((l) => l.category)}::text[], ${lines.map((l) => l.meter)}::text[],
       ${lines.map((l) => l.provider)}::text[], ${lines.map((l) => l.model)}::text[], ${lines.map((l) => l.quantity)}::float8[],
-      ${lines.map((l) => l.microCredits)}::bigint[], ${lines.map((l) => l.key_source)}::text[], ${lines.map((l) => l.seq)}::int[])
-      as u(id, category, meter, provider, model, quantity, micro_credits, key_source, seq)
+      ${lines.map((l) => l.microUsd)}::bigint[], ${lines.map((l) => l.key_source)}::text[], ${lines.map((l) => l.seq)}::int[])
+      as u(id, category, meter, provider, model, quantity, micro_usd, key_source, seq)
     where a.node_run_id = ${place.nodeRunId}::uuid and a.attempt = ${place.attempt}::int
     on conflict (dedupe_key) do nothing`;
 }
@@ -53,10 +53,10 @@ export function insertUsage(sql: Sql, place: UsagePlace, lines: readonly PricedU
  */
 async function ledgerBalance(sql: Sql, workspaceId: string): Promise<number> {
   const [row] = await sql`
-    select coalesce(b.added_micro_credits, 0) - coalesce(b.used_micro_credits, 0)
-      + coalesce((select sum(c.micro_credits) from credit_entries c
+    select coalesce(b.added_micro_usd, 0) - coalesce(b.used_micro_usd, 0)
+      + coalesce((select sum(c.micro_usd) from credit_entries c
           where c.workspace_id = w.id and c.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0)
-      - coalesce((select sum(u.micro_credits) from usage_events u
+      - coalesce((select sum(u.micro_usd) from usage_events u
           where u.workspace_id = w.id and u.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0) as balance
     from (select ${workspaceId}::uuid as id) w
     left join credit_balances b on b.workspace_id = w.id`;
@@ -64,7 +64,7 @@ async function ledgerBalance(sql: Sql, workspaceId: string): Promise<number> {
 }
 
 /** What one answer takes from the Redis balance: a hold settled at its lines' cost, or a charge without a hold. */
-export type CreditSettlement = { kind: "commit"; holdId: string; microCredits: number } | { kind: "charge"; key: string; microCredits: number };
+export type CreditSettlement = { kind: "commit"; holdId: string; microUsd: number } | { kind: "charge"; key: string; microUsd: number };
 
 /**
  * The settlements of an answer's built-in-key lines. Lines of one hold (`llm.tokens_in` and `llm.tokens_out` of a
@@ -76,10 +76,10 @@ export function creditSettlements(place: Pick<UsagePlace, "nodeRunId" | "attempt
   const charges: CreditSettlement[] = [];
   for (const line of lines) {
     if (line.key_source !== "builtin") continue;
-    if (line.hold_id) holds.set(line.hold_id, (holds.get(line.hold_id) ?? 0) + line.microCredits);
-    else if (line.microCredits > 0) charges.push({ kind: "charge", key: `${place.nodeRunId}:${place.attempt}:${line.seq}`, microCredits: line.microCredits });
+    if (line.hold_id) holds.set(line.hold_id, (holds.get(line.hold_id) ?? 0) + line.microUsd);
+    else if (line.microUsd > 0) charges.push({ kind: "charge", key: `${place.nodeRunId}:${place.attempt}:${line.seq}`, microUsd: line.microUsd });
   }
-  return [...[...holds].map(([holdId, microCredits]) => ({ kind: "commit" as const, holdId, microCredits })), ...charges];
+  return [...[...holds].map(([holdId, microUsd]) => ({ kind: "commit" as const, holdId, microUsd })), ...charges];
 }
 
 /**
@@ -99,12 +99,12 @@ export async function settleCredits(sql: Sql, redis: CreditRedis | null, place: 
   for (const settlement of settlements) {
     let result =
       settlement.kind === "commit"
-        ? await store.commit(place.workspaceId, settlement.holdId, settlement.microCredits)
-        : await store.charge(place.workspaceId, settlement.key, settlement.microCredits, { force: true });
+        ? await store.commit(place.workspaceId, settlement.holdId, settlement.microUsd)
+        : await store.charge(place.workspaceId, settlement.key, settlement.microUsd, { force: true });
     // The hold expired (a call longer than its 30 minutes) and its credits went back: charge the use at once, once
     // (`hold:<id>` is a duplicate when the hold was committed before, by a step that runs again).
-    if (settlement.kind === "commit" && result.status === "no_hold" && settlement.microCredits > 0) {
-      result = await store.charge(place.workspaceId, `hold:${settlement.holdId}`, settlement.microCredits, { force: true });
+    if (settlement.kind === "commit" && result.status === "no_hold" && settlement.microUsd > 0) {
+      result = await store.charge(place.workspaceId, `hold:${settlement.holdId}`, settlement.microUsd, { force: true });
     }
     if (result.status === "unavailable") console.error("[usage] Redis did not answer: the balance is settled by the reconcile sweep", result.error);
   }
@@ -117,14 +117,14 @@ export async function settleCredits(sql: Sql, redis: CreditRedis | null, place: 
 /** The meter of the fee every action node run pays when the node is called (not on a cache hit, never in an editor test). */
 export const NODE_RUN_METER = "node_run";
 
-/** The fee of one node run in micro-credits and its category; 0 (and logged) when `credit_rates` has no `node_run` row. */
-export function nodeRunFee(rates: readonly CreditRate[], at = Date.now()): { microCredits: number; category: string } {
+/** The fee of one node run in micro-USD and its category; 0 (and logged) when `credit_rates` has no `node_run` row. */
+export function nodeRunFee(rates: readonly CreditRate[], at = Date.now()): { microUsd: number; category: string } {
   const rate = findCreditRate(rates, { meter: NODE_RUN_METER }, at);
   if (!rate) {
     console.error(`[usage] no credit rate for meter "${NODE_RUN_METER}": node runs are free until one is added`);
-    return { microCredits: 0, category: NODE_RUN_METER };
+    return { microUsd: 0, category: NODE_RUN_METER };
   }
-  return { microCredits: computeMicroCredits(1, rate.microCreditsPerUnit), category: rate.category };
+  return { microUsd: computeMicroUsd(1, rate.microUsdPerUnit), category: rate.category };
 }
 
 /**
@@ -135,19 +135,19 @@ export function nodeRunFee(rates: readonly CreditRate[], at = Date.now()): { mic
 export async function chargeNodeRunFee(sql: Sql, redis: CreditRedis | null, place: Pick<UsagePlace, "workspaceId" | "nodeRunId" | "test">): Promise<"free" | "charged" | "exhausted"> {
   if (place.test) return "free";
   const fee = nodeRunFee(await loadRates(sql));
-  if (!redis || fee.microCredits === 0) return "charged";
+  if (!redis || fee.microUsd === 0) return "charged";
   const store = createCreditStore(redis, { loadBalance: (workspaceId) => ledgerBalance(sql, workspaceId) });
-  const result = await store.charge(place.workspaceId, `node_run:${place.nodeRunId}`, fee.microCredits);
+  const result = await store.charge(place.workspaceId, `node_run:${place.nodeRunId}`, fee.microUsd);
   if (result.status === "insufficient") return "exhausted";
   if (result.status === "unavailable") console.error("[usage] Redis did not answer: the node runs, the sweep settles the balance", result.error);
   return "charged";
 }
 
 /** The fee's row of `usage_events` (`dedupe_key` = `node_run:<nodeRunId>`), written with the attempt that called the node. */
-export function insertNodeRunFee(sql: Sql, place: UsagePlace, fee: { microCredits: number; category: string }): Query {
+export function insertNodeRunFee(sql: Sql, place: UsagePlace, fee: { microUsd: number; category: string }): Query {
   return sql`
-    insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_credits, key_source, workflow_id, run_id, node_run_id, test, dedupe_key)
-    values (${uuidv7()}::uuid, ${place.workspaceId}::uuid, ${fee.category}, ${NODE_RUN_METER}, '', '', 1, ${fee.microCredits}::bigint, null,
+    insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_usd, key_source, workflow_id, run_id, node_run_id, test, dedupe_key)
+    values (${uuidv7()}::uuid, ${place.workspaceId}::uuid, ${fee.category}, ${NODE_RUN_METER}, '', '', 1, ${fee.microUsd}::bigint, null,
       ${place.workflowId}::uuid, ${place.runId}::uuid, ${place.nodeRunId}::uuid, false, ${`node_run:${place.nodeRunId}`})
     on conflict (dedupe_key) do nothing`;
 }
