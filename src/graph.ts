@@ -146,7 +146,43 @@ const forEachNode = z.object({
   }),
 });
 
-const nodeSchema = z.discriminatedUnion("type", [triggerNode, actionNode, ifNode, switchNode, mergeNode, forEachNode]);
+/**
+ * Opens a Loop until: every node after its `round` output, up to an Until, runs again round after round (one round at a
+ * time) until the Until's check passes or `maxRounds` is reached. For each round its output is `{ round, previous, history }`.
+ */
+const loopNode = z.object({
+  id: nodeIdSchema,
+  type: z.literal("loop"),
+  position: positionSchema,
+  data: z.object({
+    label: z.string().optional(),
+    /** Rounds at most; after the last one the Until leaves by `exhausted`. */
+    maxRounds: z.int().min(1).max(20).default(3),
+    /** `stop`: a node of the round that fails fails the run. `next`: the round is not met (the error is its reason) and the next round starts. */
+    onRoundError: z.enum(["stop", "next"]).default("stop"),
+  }),
+});
+
+/**
+ * Ends a Loop until. After each round it reads `until` (met when it gives `true`), `reason` (why the round was not met) and
+ * `result` (what the round made). Leaves by `done` when a round is met, by `exhausted` when no round was.
+ */
+const untilNode = z.object({
+  id: nodeIdSchema,
+  type: z.literal("until"),
+  position: positionSchema,
+  data: z.object({
+    label: z.string().optional(),
+    /** An expression (`{{ … }}`) or a literal: the round is met when it gives `true`. */
+    until: z.unknown(),
+    /** Why the round was not met: the next round reads it as `nodes.<loop>.output.previous.reason`. */
+    reason: z.unknown().optional(),
+    /** What the round made: the next round reads it as `previous.result`, the nodes after the loop as `nodes.<until>.output.result`. */
+    result: z.unknown().optional(),
+  }),
+});
+
+const nodeSchema = z.discriminatedUnion("type", [triggerNode, actionNode, ifNode, switchNode, mergeNode, forEachNode, loopNode, untilNode]);
 
 const edgeSchema = z.object({
   id: z.string().optional(),
@@ -182,6 +218,8 @@ export type IfNode = z.infer<typeof ifNode>;
 export type SwitchNode = z.infer<typeof switchNode>;
 export type MergeNode = z.infer<typeof mergeNode>;
 export type ForEachNode = z.infer<typeof forEachNode>;
+export type LoopNode = z.infer<typeof loopNode>;
+export type UntilNode = z.infer<typeof untilNode>;
 
 export type Issue = { nodeId: string | null; path: string; message: string };
 
@@ -516,6 +554,17 @@ async function resolveLenient(value: unknown, scope: Scope): Promise<unknown> {
   }
 }
 
+/** What an Until kept for one round of its Loop. `reason` is null when the round was met. */
+export type RoundRecord = { round: number; met: boolean; result: unknown; reason: unknown };
+
+/** Checks round `round` of a Loop with the scope of that round: met when `until` gives `true` (a boolean). */
+export async function evaluateUntil(node: UntilNode, round: number, scope: Scope): Promise<RoundRecord> {
+  const met = (await resolveLenient(node.data.until, scope)) === true;
+  const result = (await resolveLenient(node.data.result, scope)) ?? null;
+  const reason = met ? null : ((await resolveLenient(node.data.reason, scope)) ?? null);
+  return { round, met, result, reason };
+}
+
 /** Handle (`true` / `false`) an `if` node takes. */
 export async function evaluateIf(node: IfNode, scope: Scope): Promise<"true" | "false"> {
   const results: boolean[] = [];
@@ -539,6 +588,8 @@ export function outputHandles(node: GraphNode): string[] {
   if (node.type === "if") return ["true", "false"];
   if (node.type === "switch") return [...node.data.cases.map((c) => c.id), ...(node.data.fallback ? ["default"] : [])];
   if (node.type === "for_each") return ["each"];
+  if (node.type === "loop") return ["round"];
+  if (node.type === "until") return ["done", "exhausted"];
   return ["out"];
 }
 
@@ -547,6 +598,7 @@ function expressionsOf(node: GraphNode): unknown[] {
   if (node.type === "if") return node.data.conditions.flatMap((c) => [c.left, c.right]);
   if (node.type === "switch") return [node.data.value, ...node.data.cases.map((c) => c.right)];
   if (node.type === "for_each") return [node.data.items];
+  if (node.type === "until") return [node.data.until, node.data.reason, node.data.result];
   return [];
 }
 
@@ -582,14 +634,17 @@ export function loopOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, strin
  */
 export function outerGraph(graph: Graph): Graph {
   const loop = loopOf(graph);
+  const round = roundOf(graph);
+  const inside = (id: string) => loop.has(id) || round.has(id);
   const edges: GraphEdge[] = [];
   for (const edge of graph.edges) {
-    if (loop.has(edge.target) || edge.sourceHandle === "each") continue;
-    const forEach = loop.get(edge.source);
-    if (forEach) edges.push({ ...edge, source: forEach, sourceHandle: "out" });
+    if (inside(edge.target) || edge.sourceHandle === "each" || edge.sourceHandle === "round") continue;
+    // From a For each loop into its gather, or from a round into its Until: from the For each / Loop, once it has ended.
+    const container = loop.get(edge.source) ?? round.get(edge.source);
+    if (container) edges.push({ ...edge, source: container, sourceHandle: "out" });
     else edges.push(edge);
   }
-  return { ...graph, nodes: graph.nodes.filter((node) => !loop.has(node.id)), edges };
+  return { ...graph, nodes: graph.nodes.filter((node) => !inside(node.id)), edges };
 }
 
 /** The graph one item walks: the For each (already ended, like a trigger) and the nodes of its loop. */
@@ -603,7 +658,7 @@ export function loopGraph(graph: Graph, forEachId: string): Graph {
   };
 }
 
-/** The state an item starts from: its For each has ended. */
+/** The state an item (or a round of a Loop) starts from: its For each (Loop) has ended. */
 export function itemStartState(forEachId: string): RunState {
   const state = emptyState();
   state.status.set(forEachId, "succeeded");
@@ -613,6 +668,63 @@ export function itemStartState(forEachId: string): RunState {
 /** Output of a `gather` Merge. `results` and `errors` are in item order; `results[i]` is null when item `i` did not get there. */
 export function gatherOutput(results: unknown[], errors: { index: number; item: unknown; node: string; error: StoredError }[]) {
   return { results, errors, count: results.length };
+}
+
+// ---------------------------------------------------------------------------
+// Loop until
+// ---------------------------------------------------------------------------
+
+/**
+ * The round of every Loop: each node reached from its `round` output, up to (not including) an Until, mapped to the id of
+ * the Loop. These nodes run once per round.
+ */
+export function roundOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, string> {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const round = new Map<string, string>();
+  for (const start of graph.edges) {
+    if (start.sourceHandle !== "round" || byId.get(start.source)?.type !== "loop") continue;
+    const walk = [start.target];
+    while (walk.length) {
+      const id = walk.shift() as string;
+      if (round.has(id) || byId.get(id)?.type === "until" || !byId.has(id)) continue;
+      round.set(id, start.source);
+      for (const edge of graph.edges) if (edge.source === id) walk.push(edge.target);
+    }
+  }
+  return round;
+}
+
+/** The Until that ends a Loop: the one a node of its round leads into. Null when there is none yet. */
+export function untilOf(graph: Pick<Graph, "nodes" | "edges">, loopId: string, round = roundOf(graph)): string | null {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  for (const edge of graph.edges) if (round.get(edge.source) === loopId && byId.get(edge.target)?.type === "until") return edge.target;
+  return null;
+}
+
+/** The graph one round walks: the Loop (already ended, like a trigger) and the nodes of its round. */
+export function roundGraph(graph: Graph, loopId: string): Graph {
+  const round = roundOf(graph);
+  const inRound = (id: string) => round.get(id) === loopId;
+  return {
+    ...graph,
+    nodes: graph.nodes.filter((node) => node.id === loopId || inRound(node.id)),
+    edges: graph.edges.filter((edge) => inRound(edge.target) && (inRound(edge.source) || edge.source === loopId)),
+  };
+}
+
+/** The state a round starts from: its Loop has started, like the trigger of a run. */
+export const roundStartState = (loopId: string): RunState => itemStartState(loopId);
+
+/** Output of a Loop for round `round` (from 1), from the records of the rounds before it. */
+export function roundOutput(round: number, history: RoundRecord[]) {
+  const before = history.slice(0, round - 1);
+  return { round, previous: before.at(-1) ?? null, history: before };
+}
+
+/** Output of an Until once its Loop is over: whether a round was met, how many ran, the last round's result, every record. */
+export function untilOutput(history: RoundRecord[]) {
+  const last = history.at(-1);
+  return { met: last?.met ?? false, rounds: history.length, result: last?.result ?? null, history };
 }
 
 /** Everything wrong with a graph, in the order found. Empty means it is valid. Same result in app and runner. */
@@ -654,6 +766,8 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
   if (triggers.length === 0) add(null, "nodes", "The workflow needs a trigger.");
 
   const loop = loopOf(graph);
+  const round = roundOf(graph);
+  const untilFor = new Map(graph.nodes.filter((node) => node.type === "loop").map((node) => [node.id, untilOf(graph, node.id, round)]));
   for (const node of graph.nodes) {
     if (node.type === "action" && node.data.disabled) {
       add(node.id, "nodes", `Node "${node.id}" is disabled: enable it or remove it before publishing.`);
@@ -673,6 +787,26 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
     const forEach = loop.get(node.id);
     if (forEach && ins.some((edge) => loop.get(edge.source) !== forEach && !(edge.source === forEach && edge.sourceHandle === "each"))) {
       add(node.id, "edges", `Node "${node.id}" runs once per item of "${forEach}": it can only get edges from nodes of that loop.`);
+    }
+    // Loop until: a Loop needs an Until; an Until has one edge in, from a round; no loop inside another.
+    if (node.type === "loop" && !untilFor.get(node.id)) {
+      add(node.id, "nodes", `Loop "${node.id}" needs an Until: connect the last node of its round to an Until node.`);
+    }
+    if (node.type === "loop" && loop.has(node.id)) {
+      add(node.id, "nodes", `Loop "${node.id}" is inside the loop of "${loop.get(node.id)}": a Loop inside a For each is not supported yet.`);
+    }
+    if ((node.type === "loop" || node.type === "for_each") && round.has(node.id)) {
+      add(node.id, "nodes", `"${node.id}" is inside the round of Loop "${round.get(node.id)}": a loop inside a Loop is not supported yet.`);
+    }
+    if (node.type === "until") {
+      const from = ins[0] && round.get(ins[0].source);
+      if (ins.length !== 1 || !from) add(node.id, "nodes", `Until "${node.id}" ends a Loop: it needs exactly one incoming edge, from a node of the Loop's round.`);
+      else if (untilFor.get(from) !== node.id) add(node.id, "nodes", `Loop "${from}" already ends at Until "${untilFor.get(from)}": a Loop has one Until.`);
+      if (node.data.until === undefined || node.data.until === null || node.data.until === "") add(node.id, "data", `Until "${node.id}" needs a check: the round is met when "until" gives true.`);
+    }
+    const inRound = round.get(node.id);
+    if (inRound && ins.some((edge) => round.get(edge.source) !== inRound && !(edge.source === inRound && edge.sourceHandle === "round"))) {
+      add(node.id, "edges", `Node "${node.id}" runs once per round of "${inRound}": it can only get edges from nodes of that round.`);
     }
   }
 
@@ -730,6 +864,12 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
           else if (ref !== null && !before.has(ref)) add(node.id, "data", `"${ref}" does not come before "${node.id}", so "{{ ${source.trim()} }}" cannot be used.`);
           else if (ref !== null && (loop.has(ref) || byId.get(ref)?.type === "for_each") && (loop.get(ref) ?? ref) !== loop.get(node.id)) {
             add(node.id, "data", `"${ref}" runs once per item: read its results from the Merge that gathers them, not with "{{ ${source.trim()} }}".`);
+          } else if (ref !== null && (round.has(ref) || byId.get(ref)?.type === "loop")) {
+            // A node of a round (or the Loop, whose output is per round) is read in that round, and by the Until that checks it.
+            const owner = round.get(ref) ?? ref;
+            if (owner !== round.get(node.id) && untilFor.get(owner) !== node.id) {
+              add(node.id, "data", `"${ref}" runs once per round: read the last round from the Until that ends the loop (result, history), not with "{{ ${source.trim()} }}".`);
+            }
           }
         }
       } catch (error) {
@@ -760,7 +900,7 @@ function edgeActive(edge: GraphEdge, node: GraphNode, state: RunState): boolean 
   const status = state.status.get(edge.source);
   if (status === undefined) return undefined;
   if (status !== "succeeded" && status !== "warning") return false;
-  if (node.type === "if" || node.type === "switch") return state.taken.get(edge.source) === edge.sourceHandle;
+  if (node.type === "if" || node.type === "switch" || node.type === "until") return state.taken.get(edge.source) === edge.sourceHandle;
   return true;
 }
 
