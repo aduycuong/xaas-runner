@@ -37,7 +37,10 @@ export function findCreditRate(rates: readonly CreditRate[], use: { meter: strin
 export function computeMicroCredits(quantity: number, microCreditsPerUnit: number): number {
   if (!(quantity > 0) || !(microCreditsPerUnit > 0)) return 0;
   const exact = quantity * microCreditsPerUnit;
-  return Math.ceil(exact - 1e-9 * Math.max(1, exact));
+  // Within float noise of a whole number: that number (0.05 × 33 800 000 000 is 1 689 999 999.9999998, not one less).
+  const whole = Math.round(exact);
+  if (Math.abs(exact - whole) <= 1e-9 * Math.max(1, exact)) return whole;
+  return Math.ceil(exact);
 }
 
 let cached: { at: number; rates: CreditRate[] } | null = null;
