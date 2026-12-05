@@ -97,10 +97,15 @@ export async function settleCredits(sql: Sql, redis: CreditRedis | null, place: 
   }
   const store = createCreditStore(redis, { loadBalance: (workspaceId) => ledgerBalance(sql, workspaceId) });
   for (const settlement of settlements) {
-    const result =
+    let result =
       settlement.kind === "commit"
         ? await store.commit(place.workspaceId, settlement.holdId, settlement.microCredits)
         : await store.charge(place.workspaceId, settlement.key, settlement.microCredits, { force: true });
+    // The hold expired (a call longer than its 30 minutes) and its credits went back: charge the use at once, once
+    // (`hold:<id>` is a duplicate when the hold was committed before, by a step that runs again).
+    if (settlement.kind === "commit" && result.status === "no_hold" && settlement.microCredits > 0) {
+      result = await store.charge(place.workspaceId, `hold:${settlement.holdId}`, settlement.microCredits, { force: true });
+    }
     if (result.status === "unavailable") console.error("[usage] Redis did not answer: the balance is settled by the reconcile sweep", result.error);
   }
 }

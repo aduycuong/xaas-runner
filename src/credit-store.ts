@@ -57,13 +57,18 @@ local after = redis.call('DECRBY', KEYS[1], ARGV[2])
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2] .. ':' .. ARGV[3])
 return {'reserved', after}`;
 
-/** KEYS: balance, holds. ARGV: holdId, actual. Gives back what the hold kept beyond the actual cost, or takes the rest. */
+/**
+ * KEYS: balance, holds, charged marker of `hold:<holdId>`. ARGV: holdId, actual, marker TTL in seconds. Gives back what
+ * the hold kept beyond the actual cost, or takes the rest; marks the hold as charged, so charging it later (`hold:<id>`,
+ * once it expired) is a duplicate.
+ */
 const COMMIT = `
 ${HELD}
 local h = redis.call('HGET', KEYS[2], ARGV[1])
 if not h then return {'no_hold', 0} end
 redis.call('HDEL', KEYS[2], ARGV[1])
 if redis.call('EXISTS', KEYS[1]) == 0 then return {'no_hold', 0} end
+redis.call('SET', KEYS[3], '1', 'EX', ARGV[3])
 local after = redis.call('INCRBY', KEYS[1], string.format('%d', held(h) - tonumber(ARGV[2])))
 return {'committed', after}`;
 
@@ -176,13 +181,13 @@ export function createCreditStore(redis: CreditRedis, options: CreditStoreOption
 
     /**
      * Settles a hold at the actual cost: gives back the rest, or takes what the estimate missed (the balance may go a
-     * little negative). `no_hold` when it was already committed or expired: the ledger still has the use, and the
-     * reconcile sweep charges it.
+     * little negative). `no_hold` when it was already committed or expired: charge `hold:<holdId>` then (forced), which
+     * is a duplicate when it was committed.
      */
     commit: (workspaceId: string, holdId: string, actual: number): Promise<CommitResult> =>
       guard(async () => {
         const keys = creditKeys(workspaceId);
-        const [status, balance] = await scripts.commit.exec([keys.balance, keys.holds], [holdId, int(actual)]);
+        const [status, balance] = await scripts.commit.exec([keys.balance, keys.holds, keys.charged(`hold:${holdId}`)], [holdId, int(actual), int(chargeTtl)]);
         return status === "committed" ? { status: "committed" as const, balance: Number(balance) } : { status: "no_hold" as const };
       }),
 
