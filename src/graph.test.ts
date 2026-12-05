@@ -529,3 +529,8 @@ test("run: loop until runs rounds one after another, each reading why the one be
   assert.deepEqual(untilOutput(history), { met: true, rounds: 2, result: 2, history });
   assert.deepEqual(untilOutput([]), { met: false, rounds: 0, result: null, history: [] });
 });
+
+test("validateGraph: a cycle points to Loop until", () => {
+  const issues = validateGraph({ nodes: [trigger(), action("a"), action("b")], edges: [edge("t", "a"), edge("a", "b"), edge("b", "a")] }).issues;
+  assert.ok(issues.some((issue) => /cycle through "a", "b".*Loop until/.test(issue.message)), JSON.stringify(issues));
+});
