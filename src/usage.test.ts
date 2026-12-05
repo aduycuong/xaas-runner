@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { judgeCallbackBody, judgeNodeOutcome, judgePollOutcome, MAX_USAGE_LINES, readUsage } from "./logic";
-import { chargeNodeRunFee, computeMicroCredits, creditSettlements, findCreditRate, nodeRunFee, priceUsage, type CreditRate } from "./usage";
+import { chargeNodeRunFee, computeMicroUsd, creditSettlements, findCreditRate, nodeRunFee, priceUsage, type CreditRate } from "./usage";
 
 const line = { meter: "llm.tokens_in", quantity: 1200, provider: "openai", model: "gpt-5-mini", key_source: "builtin" };
 
@@ -36,15 +36,15 @@ const rate = (meter: string, provider: string, model: string, perUnit: number, c
   provider,
   model,
   category,
-  microCreditsPerUnit: perUnit,
+  microUsdPerUnit: perUnit,
   effectiveFrom: from,
 });
 
 test("rates: model, then provider, then any; the latest in effect", () => {
   const rates = [rate("llm.tokens_in", "*", "*", 1), rate("llm.tokens_in", "openai", "*", 2), rate("llm.tokens_in", "openai", "gpt-5-mini", 3), rate("llm.tokens_in", "openai", "gpt-5-mini", 4, "ai_text", 1000), rate("llm.tokens_in", "openai", "gpt-5-mini", 9, "ai_text", 5000)];
-  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "openai", model: "gpt-5-mini" }, 2000)?.microCreditsPerUnit, 4);
-  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "openai", model: "other" }, 2000)?.microCreditsPerUnit, 2);
-  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "anthropic" }, 2000)?.microCreditsPerUnit, 1);
+  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "openai", model: "gpt-5-mini" }, 2000)?.microUsdPerUnit, 4);
+  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "openai", model: "other" }, 2000)?.microUsdPerUnit, 2);
+  assert.equal(findCreditRate(rates, { meter: "llm.tokens_in", provider: "anthropic" }, 2000)?.microUsdPerUnit, 1);
   assert.equal(findCreditRate(rates, { meter: "llm.tokens_out" }, 2000), null);
 });
 
@@ -52,7 +52,7 @@ test("pricing: built-in key is charged, rounded up; own secret is 0; no rate is 
   const rates = [rate("llm.tokens_in", "openai", "gpt-5-mini", 6000), rate("search.request", "exa", "*", 10_000_000, "search_web")];
   const priced = priceUsage(rates, readUsage([line, { ...line, key_source: "workspace" }, { meter: "search.request", quantity: 1, provider: "exa", key_source: "builtin" }, { meter: "x.unknown", quantity: 5, key_source: "builtin" }]));
   assert.deepEqual(
-    priced.map((p) => [p.seq, p.category, p.microCredits, p.priced]),
+    priced.map((p) => [p.seq, p.category, p.microUsd, p.priced]),
     [
       [0, "ai_text", 7_200_000, true],
       [1, "ai_text", 0, true],
@@ -60,13 +60,13 @@ test("pricing: built-in key is charged, rounded up; own secret is 0; no rate is 
       [3, "other", 0, false],
     ],
   );
-  assert.equal(computeMicroCredits(3, 0.1), 1);
-  assert.equal(computeMicroCredits(0.1 * 3, 10), 3);
+  assert.equal(computeMicroUsd(3, 0.1), 1);
+  assert.equal(computeMicroUsd(0.1 * 3, 10), 3);
 });
 
 test("node run fee: from the node_run rate; free in an editor test", async () => {
-  assert.deepEqual(nodeRunFee([rate("node_run", "*", "*", 1_000_000, "node_run")]), { microCredits: 1_000_000, category: "node_run" });
-  assert.deepEqual(nodeRunFee([]), { microCredits: 0, category: "node_run" });
+  assert.deepEqual(nodeRunFee([rate("node_run", "*", "*", 1_000_000, "node_run")]), { microUsd: 1_000_000, category: "node_run" });
+  assert.deepEqual(nodeRunFee([]), { microUsd: 0, category: "node_run" });
   const sql = (() => {
     throw new Error("an editor test reads nothing");
   }) as never;
@@ -74,8 +74,8 @@ test("node run fee: from the node_run rate; free in an editor test", async () =>
 });
 
 test("settlements: the lines of one hold are one commit of their sum; lines without a hold are charged", () => {
-  const priced = (extra: Record<string, unknown>, seq: number, microCredits: number) =>
-    ({ ...line, key_source: "builtin" as const, seq, category: "ai_text", microCredits, priced: true, ...extra });
+  const priced = (extra: Record<string, unknown>, seq: number, microUsd: number) =>
+    ({ ...line, key_source: "builtin" as const, seq, category: "ai_text", microUsd, priced: true, ...extra });
   const place = { nodeRunId: "nr", attempt: 2 };
   assert.deepEqual(
     creditSettlements(place, [
@@ -87,9 +87,9 @@ test("settlements: the lines of one hold are one commit of their sum; lines with
       priced({ key_source: "workspace", hold_id: "h3" }, 5, 0),
     ]),
     [
-      { kind: "commit", holdId: "h1", microCredits: 1000 },
-      { kind: "commit", holdId: "h2", microCredits: 0 },
-      { kind: "charge", key: "nr:2:3", microCredits: 50 },
+      { kind: "commit", holdId: "h1", microUsd: 1000 },
+      { kind: "commit", holdId: "h2", microUsd: 0 },
+      { kind: "charge", key: "nr:2:3", microUsd: 50 },
     ],
   );
 });

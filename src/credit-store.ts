@@ -7,11 +7,11 @@
  * it is (like `src/db.ts`); change it here and in every copy.
  *
  * Keys, with the workspace id as hash tag so they always land on the same shard:
- * - `credits:{<ws>}:balance`: available micro-credits (credits − usage − what holds keep). May go negative.
- * - `credits:{<ws>}:holds`: hash `holdId` → `<micro-credits>:<expiresAtMs>`, credits kept for a call in progress.
+ * - `credits:{<ws>}:balance`: available micro-USD (added − used − what holds keep). May go negative.
+ * - `credits:{<ws>}:holds`: hash `holdId` → `<micro-USD>:<expiresAtMs>`, credits kept for a call in progress.
  * - `credits:{<ws>}:charged:<key>`: marks a direct charge as done, so a retried charge is not taken twice (expires).
  *
- * Amounts are integers of micro-credits, passed and returned as numbers (exact up to 2^53, about 9 billion credits).
+ * Amounts are integers of micro-USD, passed and returned as numbers (exact up to 2^53, about 9 billion USD).
  */
 
 /** The part of an Upstash Redis client this needs (`Redis` of `@upstash/redis` fits). */
@@ -20,7 +20,7 @@ export type CreditRedis = {
 };
 
 export type CreditStoreOptions = {
-  /** Balance from Postgres (credits added − credits used), in micro-credits: used when Redis has none for the workspace. */
+  /** Balance from Postgres (credits added − credits used), in micro-USD: used when Redis has none for the workspace. */
   loadBalance(workspaceId: string): Promise<number>;
   /** How long a hold keeps credits when nobody commits it (default 30 minutes). */
   holdTtlMs?: number;
@@ -36,7 +36,7 @@ export type CommitResult = { status: "committed"; balance: number } | { status: 
 export type ChargeResult = { status: "charged"; balance: number } | { status: "duplicate"; balance: number } | { status: "insufficient"; balance: number } | CreditUnavailable;
 export type CreditResult = { status: "credited"; balance: number } | { status: "not_loaded" } | CreditUnavailable;
 export type BalanceResult = { status: "ok"; balance: number } | CreditUnavailable;
-export type ReleaseResult = { status: "released"; holds: number; microCredits: number } | CreditUnavailable;
+export type ReleaseResult = { status: "released"; holds: number; microUsd: number } | CreditUnavailable;
 
 /** Hold values are `<amount>:<expiresAtMs>`. Numbers given to redis.call go through string.format('%d'), never Lua's own tostring (1e+14). */
 const HELD = `local function held(v) return tonumber(string.match(v, '^(%-?%d+)')) end`;
@@ -120,7 +120,7 @@ export function creditKeys(workspaceId: string) {
 }
 
 const int = (value: number) => {
-  if (!Number.isSafeInteger(value)) throw new Error(`Credits must be whole micro-credits, got ${value}.`);
+  if (!Number.isSafeInteger(value)) throw new Error(`Amounts must be whole micro-USD, got ${value}.`);
   return String(value);
 };
 
@@ -161,7 +161,7 @@ export function createCreditStore(redis: CreditRedis, options: CreditStoreOption
   };
 
   return {
-    /** Available micro-credits, read from Redis (loaded from Postgres the first time). */
+    /** Available micro-USD, read from Redis (loaded from Postgres the first time). */
     balance: (workspaceId: string): Promise<BalanceResult> =>
       guard(async () => {
         const [, balance] = await withBalance(workspaceId, () => scripts.read.exec([creditKeys(workspaceId).balance], []));
@@ -216,8 +216,8 @@ export function createCreditStore(redis: CreditRedis, options: CreditStoreOption
     releaseExpiredHolds: (workspaceId: string, now = Date.now()): Promise<ReleaseResult> =>
       guard(async () => {
         const keys = creditKeys(workspaceId);
-        const [, holds, microCredits] = await scripts.release.exec([keys.balance, keys.holds], [int(now)]);
-        return { status: "released" as const, holds: Number(holds), microCredits: Number(microCredits) };
+        const [, holds, microUsd] = await scripts.release.exec([keys.balance, keys.holds], [int(now)]);
+        return { status: "released" as const, holds: Number(holds), microUsd: Number(microUsd) };
       }),
   };
 }
