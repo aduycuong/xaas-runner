@@ -825,7 +825,7 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
   }
   if (order.length < graph.nodes.length) {
     const stuck = graph.nodes.filter((node) => !order.includes(node.id)).map((node) => node.id);
-    add(stuck[0], "edges", `The graph has a loop through ${stuck.map((id) => `"${id}"`).join(", ")}.`);
+    add(stuck[0], "edges", `The graph has a cycle through ${stuck.map((id) => `"${id}"`).join(", ")}: edges cannot go back. To run nodes again, use a Loop until (a \`loop\` node and an \`until\` node).`);
   }
 
   const reached = new Set<string>(triggers.map((node) => node.id));
