@@ -33,7 +33,6 @@
     { "binding": "NODE_IMAGE_COMPOSE_V1_1_0", "service": "node-image-compose-v1-1-0" },
     { "binding": "NODE_IMAGE_TRANSFORM_V1_1_0", "service": "node-image-transform-v1-1-0" },
     { "binding": "NODE_IMAGE_GEMINI_V1_1_1", "service": "node-image-gemini-v1-1-1" },
-    { "binding": "NODE_AI_LLM_V2_3_1", "service": "node-ai-llm-v2-3-1" },
     { "binding": "NODE_FILES_UPLOAD_LINK_V1_0_0", "service": "node-files-upload-link-v1-0-0" },
     { "binding": "NODE_EXA_SEARCH_V1_0_0", "service": "node-exa-search-v1-0-0" },
     { "binding": "NODE_EXA_GET_CONTENTS_V1_0_0", "service": "node-exa-get-contents-v1-0-0" },
@@ -56,7 +55,6 @@
     { "binding": "NODE_NOTIFY_EMAIL_V3_0_0", "service": "node-notify-email-v3-0-0" },
     { "binding": "NODE_HTML_RENDER_V2_0_0", "service": "node-html-render-v2-0-0" },
     { "binding": "NODE_CORE_ECHO_V1_6_0", "service": "node-core-echo-v1-6-0" },
-    { "binding": "NODE_AI_LLM_V2_4_0", "service": "node-ai-llm-v2-4-0" },
     { "binding": "NODE_EXA_SEARCH_V1_1_0", "service": "node-exa-search-v1-1-0" },
     { "binding": "NODE_EXA_ANSWER_V1_1_0", "service": "node-exa-answer-v1-1-0" },
     { "binding": "NODE_EXA_GET_CONTENTS_V1_1_0", "service": "node-exa-get-contents-v1-1-0" },
@@ -77,8 +75,9 @@
     { "binding": "NODE_FILES_READ_V1_0_0", "service": "node-files-read-v1-0-0" },
     { "binding": "NODE_FILES_READ_V1_1_0", "service": "node-files-read-v1-1-0" },
     { "binding": "NODE_FILES_DELETE_V1_0_0", "service": "node-files-delete-v1-0-0" },
-    { "binding": "NODE_AI_HTML_V1_0_0", "service": "node-ai-html-v1-0-0" },
-    { "binding": "NODE_HTML_PDF_V1_0_0", "service": "node-html-pdf-v1-0-0" }
+    { "binding": "NODE_HTML_PDF_V1_0_0", "service": "node-html-pdf-v1-0-0" },
+    { "binding": "NODE_AI_LLM_V3_0_0", "service": "node-ai-llm-v3-0-0" },
+    { "binding": "NODE_AI_HTML_V2_0_0", "service": "node-ai-html-v2-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
