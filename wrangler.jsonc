@@ -76,7 +76,9 @@
     { "binding": "NODE_IMAGE_GEMINI_V1_2_0", "service": "node-image-gemini-v1-2-0" },
     { "binding": "NODE_FILES_READ_V1_0_0", "service": "node-files-read-v1-0-0" },
     { "binding": "NODE_FILES_READ_V1_1_0", "service": "node-files-read-v1-1-0" },
-    { "binding": "NODE_FILES_DELETE_V1_0_0", "service": "node-files-delete-v1-0-0" }
+    { "binding": "NODE_FILES_DELETE_V1_0_0", "service": "node-files-delete-v1-0-0" },
+    { "binding": "NODE_AI_HTML_V1_0_0", "service": "node-ai-html-v1-0-0" },
+    { "binding": "NODE_HTML_PDF_V1_0_0", "service": "node-html-pdf-v1-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
