@@ -11,6 +11,7 @@ import {
   evaluateUntil,
   ExpressionError,
   gatherOutput,
+  isItemToken,
   itemStartState,
   loopGraph,
   loopOf,
@@ -100,6 +101,27 @@ test("validateGraph checks expressions: syntax, upstream only, vars but no secre
   assert.match(validateGraph(withInput("{{ vars }}")).issues[0].message, /vars.<NAME>/);
   assert.match(validateGraph(withInput("{{ nodes.b.y }}")).issues[0].message, /nodes.<id>.output/);
   assert.match(validateGraph(withInput("{{ foo.bar }}")).issues[0].message, /Unknown source/);
+});
+
+test("item tokens ($item, $index) stay as written: not evaluated, not checked", async () => {
+  assert.equal(isItemToken(" $item.name "), true);
+  assert.equal(isItemToken("$index"), true);
+  assert.equal(isItemToken("$item"), true);
+  assert.equal(isItemToken("$items.x"), false);
+  assert.equal(isItemToken("$indexOf(x)"), false);
+  assert.equal(isItemToken("input.item"), false);
+  assert.equal(isItemToken("$count($item)"), false);
+  assert.equal(await resolveValue("{{ $item.name }}", scope), "{{ $item.name }}");
+  assert.equal(await resolveValue(" {{$index}} ", scope), " {{$index}} ");
+  assert.equal(await resolveValue("Row {{ $index }}: {{ $item.sku }} for {{ input.name }}", scope), "Row {{ $index }}: {{ $item.sku }} for An");
+  assert.deepEqual(await resolveValue({ blocks: [{ text: "{{ $item.x }}", n: "{{ input.n }}" }] }, scope), { blocks: [{ text: "{{ $item.x }}", n: 5 }] });
+  assert.deepEqual(collectExpressions(["{{ $item.a }} {{ input.x }}", "{{ $index }}"]), [" input.x "]);
+  const withInput = (value: string) => ({
+    nodes: [trigger(), action("a", { x: { mode: "expr", value } })],
+    edges: [edge("t", "a")],
+  });
+  assert.deepEqual(validateGraph(withInput("{{ $item.name }} / {{ $index }}")).issues, []);
+  assert.deepEqual(variableNames("{{ $item.vars }} {{ vars.A }}"), ["A"]);
 });
 
 test("validateGraph: schema errors and the unsupported merge mode", () => {

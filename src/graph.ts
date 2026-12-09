@@ -416,9 +416,18 @@ async function evaluateToken(source: string, scope: Scope, mode: ResolveMode): P
 }
 
 /**
+ * Whether the inside of a `{{ … }}` starts with `$item` or `$index`: a token of a Dynamic fields block (Ask human), filled
+ * per item by the app when it opens the request. The runner leaves it as written: not evaluated, not checked.
+ */
+export function isItemToken(source: string): boolean {
+  return /^\s*\$(item|index)\b/.test(source);
+}
+
+/**
  * Replaces expressions in a JSON value. A string that is one expression keeps the type of its
  * value; inside a longer string values become text (`undefined` becomes ""). `mode` says what a
- * missing value or a failed evaluation does (see `ResolveMode`).
+ * missing value or a failed evaluation does (see `ResolveMode`). Item tokens (`isItemToken`) stay
+ * as written: a string that is one item token is returned unchanged.
  */
 export async function resolveValue(value: unknown, scope: Scope, mode: ResolveMode = "strict"): Promise<unknown> {
   if (typeof value === "string") {
@@ -426,11 +435,13 @@ export async function resolveValue(value: unknown, scope: Scope, mode: ResolveMo
     const expressions = parts.filter((part) => part.kind === "expr");
     if (expressions.length === 0) return value;
     if (expressions.length === 1 && parts.every((part) => part.kind === "expr" || part.text.trim() === "")) {
+      if (isItemToken(expressions[0].source)) return value;
       return evaluateToken(expressions[0].source, scope, mode);
     }
     let out = "";
     for (const part of parts) {
       if (part.kind === "text") out += part.text;
+      else if (isItemToken(part.source)) out += `{{${part.source}}}`;
       else {
         const found = await evaluateToken(part.source, scope, mode);
         out += found === undefined ? "" : typeof found === "string" ? found : JSON.stringify(found);
@@ -446,9 +457,9 @@ export async function resolveValue(value: unknown, scope: Scope, mode: ResolveMo
   return value;
 }
 
-/** Every `{{ … }}` source inside a value, for checking references without running anything. */
+/** Every `{{ … }}` source inside a value, for checking references without running anything. Item tokens are skipped. */
 export function collectExpressions(value: unknown): string[] {
-  if (typeof value === "string") return templateParts(value).flatMap((part) => (part.kind === "expr" ? [part.source] : []));
+  if (typeof value === "string") return templateParts(value).flatMap((part) => (part.kind === "expr" && !isItemToken(part.source) ? [part.source] : []));
   if (Array.isArray(value)) return value.flatMap(collectExpressions);
   if (value !== null && typeof value === "object") return Object.values(value).flatMap(collectExpressions);
   return [];
