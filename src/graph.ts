@@ -269,33 +269,82 @@ function describe(error: unknown): string {
   return `${message ?? String(error)}${where}`;
 }
 
+/** Characters of a JSONata name or number (`$` starts variables and functions). */
+const NAME_CHAR = /[\p{L}\p{N}_$]/u;
+/** Words after which a `/` starts a regex, like after an operator. */
+const OPERATOR_WORDS = new Set(["and", "or", "in"]);
+
 /**
- * Splits a text into plain text and `{{ … }}` expressions. Braces and quoted strings inside an expression are
- * balanced, so `{{ {"a": {"b": 1}} }}` is one expression. An unclosed `{{` is plain text.
+ * The index of the `/` that closes a JSONata regex whose pattern starts at `start`, or -1. Like the JSONata lexer, a `/` closes
+ * the regex when it is not escaped and every `(`, `[`, `{` before it in the pattern is closed, so quotes inside are plain characters.
+ */
+function regexEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (c === "\\") i++;
+    else if (c === "/" && depth === 0) return i;
+    else if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+  }
+  return -1;
+}
+
+/**
+ * The index of the `}}` that closes the expression starting at `start`, or -1. Skips strings, backtick names, comments and regex
+ * literals, and balances braces. A `/` starts a regex where an operand is expected (as the JSONata lexer reads it): at the start,
+ * after an operator, `(`, `[`, `{`, `,`, `:`, `;` or `and`/`or`/`in`; after a name, number, `)`, `]`, `}` or string it divides.
+ */
+function expressionEnd(text: string, start: number): number {
+  let depth = 0;
+  let operand = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\v") continue;
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0) return -1;
+      i = close + 1;
+    } else if (c === "/" && !operand) {
+      const close = regexEnd(text, i + 1);
+      if (close < 0) return -1;
+      i = close;
+      while (text[i + 1] === "i" || text[i + 1] === "m") i++;
+      operand = true;
+    } else if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === "\\" && c !== "`" ? 2 : 1;
+      if (j >= text.length) return -1;
+      i = j;
+      operand = true;
+    } else if (NAME_CHAR.test(c)) {
+      let j = i;
+      while (j < text.length && NAME_CHAR.test(text[j])) j++;
+      operand = !OPERATOR_WORDS.has(text.slice(i, j));
+      i = j - 1;
+    } else if (c === "}" && depth === 0) {
+      if (text[i + 1] === "}") return i;
+      operand = true;
+    } else {
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+      operand = c === ")" || c === "]" || c === "}";
+    }
+  }
+  return -1;
+}
+
+/**
+ * Splits a text into plain text and `{{ … }}` expressions. Braces, quoted strings, comments and regex literals inside an expression
+ * are skipped, so `{{ {"a": {"b": 1}} }}` and `{{ $match(x, /["'}]/) }}` are one expression each. An unclosed `{{` is plain text
+ * (`unclosedExpression` finds it).
  */
 export function templateParts(text: string): TemplatePart[] {
   const parts: TemplatePart[] = [];
   let from = 0;
   let open = text.indexOf("{{");
   while (open >= 0) {
-    let depth = 0;
-    let quote: string | null = null;
-    let end = -1;
-    for (let i = open + 2; i < text.length; i++) {
-      const c = text[i];
-      if (quote) {
-        if (c === "\\" && quote !== "`") i++;
-        else if (c === quote) quote = null;
-      } else if (c === '"' || c === "'" || c === "`") quote = c;
-      else if (c === "{") depth++;
-      else if (c === "}") {
-        if (depth > 0) depth--;
-        else if (text[i + 1] === "}") {
-          end = i;
-          break;
-        }
-      }
-    }
+    const end = expressionEnd(text, open + 2);
     if (end < 0) break;
     if (open > from) parts.push({ kind: "text", text: text.slice(from, open) });
     parts.push({ kind: "expr", source: text.slice(open + 2, end) });
@@ -304,6 +353,29 @@ export function templateParts(text: string): TemplatePart[] {
   }
   if (from < text.length) parts.push({ kind: "text", text: text.slice(from) });
   return parts;
+}
+
+/**
+ * The first `{{ …` inside a value that does not close (an unended string or regex, or a missing `}}`), up to 60 characters, or
+ * null. Such text is plain text to `templateParts`, so the expression would not run: the graph check reports it.
+ */
+export function unclosedExpression(value: unknown): string | null {
+  if (typeof value === "string") {
+    for (const part of templateParts(value)) {
+      const open = part.kind === "text" ? part.text.indexOf("{{") : -1;
+      if (open >= 0) {
+        const rest = part.kind === "text" ? part.text.slice(open) : "";
+        return rest.length > 60 ? `${rest.slice(0, 60)}…` : rest;
+      }
+    }
+    return null;
+  }
+  const items = Array.isArray(value) ? value : value !== null && typeof value === "object" ? Object.values(value) : [];
+  for (const item of items) {
+    const found = unclosedExpression(item);
+    if (found !== null) return found;
+  }
+  return null;
 }
 
 /** The leading names and fixed indexes of a path that starts at a root name. */
@@ -867,6 +939,10 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
   };
   for (const node of graph.nodes) {
     const before = ancestors(node.id);
+    for (const value of expressionsOf(node)) {
+      const unclosed = unclosedExpression(value);
+      if (unclosed !== null) add(node.id, "data", `"${unclosed}" is not a complete expression (a string, regex or "}}" is not closed), so it would be used as text.`);
+    }
     for (const source of expressionsOf(node).flatMap(collectExpressions)) {
       try {
         for (const path of parseExpression(source)) {
