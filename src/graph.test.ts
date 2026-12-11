@@ -27,6 +27,7 @@ import {
   roundStartState,
   startState,
   templateParts,
+  unclosedExpression,
   untilOf,
   untilOutput,
   validateGraph,
@@ -101,6 +102,10 @@ test("validateGraph checks expressions: syntax, upstream only, vars but no secre
   assert.match(validateGraph(withInput("{{ vars }}")).issues[0].message, /vars.<NAME>/);
   assert.match(validateGraph(withInput("{{ nodes.b.y }}")).issues[0].message, /nodes.<id>.output/);
   assert.match(validateGraph(withInput("{{ foo.bar }}")).issues[0].message, /Unknown source/);
+  // An expression that does not close (here a regex with no end) would be used as text: reported, not passed.
+  assert.match(validateGraph(withInput("{{ $match(input.x, /it's }}")).issues[0].message, /not a complete expression/);
+  assert.match(validateGraph(withInput("Total: {{ input.x ")).issues[0].message, /not a complete expression/);
+  assert.deepEqual(validateGraph(withInput("{{ $match(input.x, /[\"'\\{]/) }}")).issues, []);
 });
 
 test("item tokens ($item, $index) stay as written: not evaluated, not checked", async () => {
@@ -190,6 +195,42 @@ test("expressions: syntax and evaluation errors, and what an expression reads", 
     { kind: "text", text: " b " },
     { kind: "expr", source: ' "}}" ' },
   ]);
+});
+
+test("templateParts: regex literals, comments and division", async () => {
+  const exprs = (text: string) => templateParts(text).filter((p) => p.kind === "expr").map((p) => (p as { source: string }).source.trim());
+  // Quotes and braces inside a regex are pattern characters, not strings or blocks.
+  assert.deepEqual(exprs("{{ $match(input.message, /https?:\\/\\/[^\\s<>\"']+/).match }}"), ["$match(input.message, /https?:\\/\\/[^\\s<>\"']+/).match"]);
+  assert.deepEqual(templateParts("{{ $match(x, /it's/) }} and {{ y }}"), [
+    { kind: "expr", source: " $match(x, /it's/) " },
+    { kind: "text", text: " and " },
+    { kind: "expr", source: " y " },
+  ]);
+  assert.deepEqual(exprs("{{ $contains(x, /[\\{]/) }} {{ y }}"), ["$contains(x, /[\\{]/)", "y"]);
+  assert.deepEqual(exprs("{{ $contains(x, /[/]/) }}"), ["$contains(x, /[/]/)"]);
+  // Like JSONata, an unescaped "(", "[" or "{" in a regex needs its closer: "/[{]/" does not end (JSONata: S0302).
+  assert.equal(unclosedExpression("{{ $contains(x, /[{]/) }} {{ y }}"), "{{ $contains(x, /[{]/) }} {{ y }}");
+  assert.deepEqual(exprs("{{ $replace(x, /\\}\\}/i, '') }}"), ["$replace(x, /\\}\\}/i, '')"]);
+  assert.deepEqual(exprs("{{ x ~> $match(/a\\/'b/m) }}"), ["x ~> $match(/a\\/'b/m)"]);
+  assert.deepEqual(exprs("{{ a and /'/ }}"), ["a and /'/"]);
+  // After an operand a slash divides.
+  assert.deepEqual(exprs("{{ a / b }}"), ["a / b"]);
+  assert.deepEqual(templateParts("{{ x / 2 }} and {{ y }}"), [
+    { kind: "expr", source: " x / 2 " },
+    { kind: "text", text: " and " },
+    { kind: "expr", source: " y " },
+  ]);
+  assert.deepEqual(exprs("{{ (a + 1) / 2 }} {{ $sum(xs) / $count(xs) }} {{ a[0] / \"x\".length }} {{ y }}"), ["(a + 1) / 2", "$sum(xs) / $count(xs)", 'a[0] / "x".length', "y"]);
+  // Comments are skipped, quotes in them included.
+  assert.deepEqual(exprs("{{ /* it's */ x }} {{ y }}"), ["/* it's */ x", "y"]);
+  const mail = { ...scope, input: { message: 'see https://a.test/inv.pdf" now' } };
+  assert.equal(await resolveValue("{{ $match(input.message, /https?:\\/\\/[^\\s<>\"']+/).match }}", mail), "https://a.test/inv.pdf");
+  assert.equal(await resolveValue("{{ 10 / 4 }} and {{ $uppercase('x') }}", mail), "2.5 and X");
+  // A `{{` that does not close stays text, and is found.
+  assert.deepEqual(templateParts("{{ $match(x, /it's }}"), [{ kind: "text", text: "{{ $match(x, /it's }}" }]);
+  assert.equal(unclosedExpression({ a: ["ok {{ x }}", "{{ 'open }}"] }), "{{ 'open }}");
+  assert.equal(unclosedExpression("{{ x }} and {{ y }}"), null);
+  assert.equal(unclosedExpression(42), null);
 });
 
 test("expressions: a missing value is an error in required inputs, undefined in optional ones and in conditions", async () => {
