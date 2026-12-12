@@ -42,7 +42,6 @@
     { "binding": "NODE_FILES_WRITE_V3_0_0", "service": "node-files-write-v3-0-0" },
     { "binding": "NODE_FILES_SET_VIEWER_V3_0_0", "service": "node-files-set-viewer-v3-0-0" },
     { "binding": "NODE_HTML_RENDER_V4_0_0", "service": "node-html-render-v4-0-0" },
-    { "binding": "NODE_AI_HTML_V3_0_0", "service": "node-ai-html-v3-0-0" },
     { "binding": "NODE_AI_LLM_V5_0_0", "service": "node-ai-llm-v5-0-0" },
     { "binding": "NODE_FILES_DELETE_V2_0_0", "service": "node-files-delete-v2-0-0" },
     { "binding": "NODE_FILES_DOWNLOAD_V2_0_0", "service": "node-files-download-v2-0-0" },
@@ -64,7 +63,8 @@
     { "binding": "NODE_APIFY_RUN_ACTOR_V2_0_0", "service": "node-apify-run-actor-v2-0-0" },
     { "binding": "NODE_GDRIVE_READ_FILE_V2_0_0", "service": "node-gdrive-read-file-v2-0-0" },
     { "binding": "NODE_GDRIVE_READ_LINK_V2_0_0", "service": "node-gdrive-read-link-v2-0-0" },
-    { "binding": "NODE_CORE_ECHO_V2_0_0", "service": "node-core-echo-v2-0-0" }
+    { "binding": "NODE_CORE_ECHO_V2_0_0", "service": "node-core-echo-v2-0-0" },
+    { "binding": "NODE_AI_HTML_V4_0_0", "service": "node-ai-html-v4-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
