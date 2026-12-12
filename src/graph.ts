@@ -37,13 +37,16 @@ const inputSchema = z.object({ mode: z.enum(["fixed", "expr"]), value: z.unknown
 /**
  * What a node resource is chosen to be, by the resource's name: a secret or variable name, or a connection id (string);
  * an item of a connection (Drive file or folder, channel, chat, Page); a path in workspace files (`""` is the workspace
- * root, a folder only); the platform's key for a secret the node declares `builtin` (paid in credits, milestone 32.6).
+ * root, a folder only); the folders of ALLOWED_FOLDERS (`{ paths }`, app milestone 48); the platform's key for a secret
+ * the node declares `builtin` (paid in credits, milestone 32.6).
  * Same as the app's `lib/workflows/graph.ts`.
  */
 const resourceChoiceSchema = z.union([
   z.string().min(1).max(64),
   z.object({ connectionId: z.uuid(), id: z.string().min(1).max(200) }),
   z.object({ path: z.string().max(500) }),
+  // ALLOWED_FOLDERS (app milestone 48): the folders a node may read and write in.
+  z.object({ paths: z.array(z.string().max(500)).max(50) }),
   z.object({ builtin: z.literal(true) }),
 ]);
 
