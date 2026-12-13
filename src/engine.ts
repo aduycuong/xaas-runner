@@ -7,6 +7,7 @@
 // a `flow:<n>` step does it. A step that leaves nothing more to do ends the run itself.
 
 import { callbackUrl } from "./callback-url";
+import { folderVariableNames, resolveFolderVariables } from "./folder-variable";
 import type { Query, Sql } from "./db";
 import {
   emptyState,
@@ -316,7 +317,10 @@ type RunRow = {
   workflow_slug: string;
   workflow_version: number;
   definition: unknown;
-  /** The workspace variables the graph's expressions read (`{{ vars.NAME }}`), in the run's environment (`readVariables`). */
+  /**
+   * The workspace variables the graph's expressions read (`{{ vars.NAME }}`) and the variables of its ALLOWED_FOLDERS
+   * (app milestone 52), in the run's environment (`readVariables`).
+   */
   vars: Record<string, unknown>;
 };
 type NodeRunRow = { node_id: string; iteration: number | null; status: string; input: unknown; output: unknown; error: StoredError | null };
@@ -360,7 +364,8 @@ async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns
   ]);
   if (!runs[0]) return null;
   const run = runs[0] as unknown as Omit<RunRow, "vars">;
-  const vars = await readVariables(sql, run.workspace_id, run.env, variableNames([run.definition, run.test]));
+  const names = [...new Set([...variableNames([run.definition, run.test]), ...folderVariableNames(run.definition)])].sort();
+  const vars = await readVariables(sql, run.workspace_id, run.env, names);
   return { run: { ...run, vars }, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
 }
 
@@ -987,12 +992,17 @@ function leaseMs(attemptMs: number, backoffMs: number): number {
   return attemptMs + backoffMs + RESOURCE_TOKEN_GRACE_MS;
 }
 
-/** The run token of one call to the node: for this attempt, valid for the call (`ttlMs`) and a grace. */
+/**
+ * The run token of one call to the node: for this attempt, valid for the call (`ttlMs`) and a grace. The variable of an
+ * ALLOWED_FOLDERS choice travels as its folder (`prepareCall` already failed the node when it has none).
+ */
 function tokenFor(scope: ActionScope, version: VersionRow, nodeRunId: string, attempt: number, ttlMs: number): Promise<string> {
   const { env, run, runId, node } = scope;
+  const resolved = resolveFolderVariables(node.data.resources ?? {}, run.vars);
+  const res = resolved.ok ? resolved.resources : node.data.resources ?? {};
   return resourceToken(
     env.resourceTokenSecret,
-    { ws: run.workspace_id, env: run.env, run: runId, wf: run.workflow_id, node: node.id, nr: nodeRunId, at: attempt, res: node.data.resources ?? {}, dec: version.resources ?? [] },
+    { ws: run.workspace_id, env: run.env, run: runId, wf: run.workflow_id, node: node.id, nr: nodeRunId, at: attempt, res, dec: version.resources ?? [] },
     ttlMs,
   );
 }
@@ -1205,6 +1215,13 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
     await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure, iteration }])]);
     await failRunAt(sql, runId, null, failure);
     return { kind: "ended", result: { ends: [{ id: nodeId, status: "failed" }], finished: true, failed: failure } };
+  }
+  // The variable of ALLOWED_FOLDERS (app milestone 52) must give a folder in the run's environment; not retried.
+  const folders = resolveFolderVariables(node.data.resources ?? {}, run.vars);
+  if (!folders.ok) {
+    const failure = { code: folders.failure.code, message: `Node "${nodeId}": ${folders.failure.message}` };
+    await sql.transaction([...skipRows, ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "action", label, status: "failed", error: failure, iteration }])]);
+    return { kind: "ended", result: await finishAfterFailure(sql, scope, failure) };
   }
   const { scope: exprScope } = buildScope(run, runId, nodeRuns, {}, at);
   try {
