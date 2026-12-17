@@ -16,7 +16,6 @@
   "services": [
     { "binding": "NODE_CORE_DELAY_V1_0_0", "service": "node-core-delay-v1-0-0" },
     { "binding": "NODE_CORE_POLL_DELAY_V1_0_0", "service": "node-core-poll-delay-v1-0-0" },
-    { "binding": "NODE_HTTP_REQUEST_V1_0_0", "service": "node-http-request-v1-0-0" },
     { "binding": "NODE_DATA_TRANSFORM_V1_0_0", "service": "node-data-transform-v1-0-0" },
     { "binding": "NODE_FB_PAGE_POST_V1_0_0", "service": "node-fb-page-post-v1-0-0" },
     { "binding": "NODE_GSHEET_APPEND_V1_0_0", "service": "node-gsheet-append-v1-0-0" },
@@ -43,7 +42,6 @@
     { "binding": "NODE_FILES_SET_VIEWER_V3_0_0", "service": "node-files-set-viewer-v3-0-0" },
     { "binding": "NODE_HTML_RENDER_V4_0_0", "service": "node-html-render-v4-0-0" },
     { "binding": "NODE_AI_LLM_V5_0_0", "service": "node-ai-llm-v5-0-0" },
-    { "binding": "NODE_FILES_DELETE_V2_0_0", "service": "node-files-delete-v2-0-0" },
     { "binding": "NODE_FILES_DOWNLOAD_V2_0_0", "service": "node-files-download-v2-0-0" },
     { "binding": "NODE_FILES_EMBED_V2_0_0", "service": "node-files-embed-v2-0-0" },
     { "binding": "NODE_FILES_FIND_V2_0_0", "service": "node-files-find-v2-0-0" },
@@ -67,7 +65,8 @@
     { "binding": "NODE_AI_HTML_V4_0_0", "service": "node-ai-html-v4-0-0" },
     { "binding": "NODE_FILES_DELETE_V2_1_0", "service": "node-files-delete-v2-1-0" },
     { "binding": "NODE_FILES_UNZIP_V1_0_0", "service": "node-files-unzip-v1-0-0" },
-    { "binding": "NODE_FILES_GROUP_BY_V1_0_0", "service": "node-files-group-by-v1-0-0" }
+    { "binding": "NODE_FILES_GROUP_BY_V1_0_0", "service": "node-files-group-by-v1-0-0" },
+    { "binding": "NODE_HTTP_REQUEST_V2_0_0", "service": "node-http-request-v2-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
