@@ -66,7 +66,10 @@
     { "binding": "NODE_FILES_DELETE_V2_1_0", "service": "node-files-delete-v2-1-0" },
     { "binding": "NODE_FILES_UNZIP_V1_0_0", "service": "node-files-unzip-v1-0-0" },
     { "binding": "NODE_FILES_GROUP_BY_V1_0_0", "service": "node-files-group-by-v1-0-0" },
-    { "binding": "NODE_HTTP_REQUEST_V2_0_0", "service": "node-http-request-v2-0-0" }
+    { "binding": "NODE_HTTP_REQUEST_V2_0_0", "service": "node-http-request-v2-0-0" },
+    { "binding": "NODE_FILES_UPDATE_V1_0_0", "service": "node-files-update-v1-0-0" },
+    { "binding": "NODE_FILES_WRITE_V3_1_0", "service": "node-files-write-v3-1-0" },
+    { "binding": "NODE_FILES_READ_V2_1_0", "service": "node-files-read-v2-1-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
