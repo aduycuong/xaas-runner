@@ -31,10 +31,13 @@ export type UsagePlace = { workspaceId: string; workflowId: string; runId: strin
 
 /**
  * One insert of every line, for the transaction that ends the attempt. `dedupe_key` = `<attemptId>:<seq>`: the same
- * answer written twice (a step that runs again) is kept once.
+ * answer written twice (a step that runs again) is kept once. The rows inserted are added to `node_runs.micro_usd`,
+ * which outlives the pruning of `usage_events`: rows skipped by `on conflict` are not returned, so a step that runs
+ * again adds nothing. The broker does the same (`credits.ts`).
  */
 export function insertUsage(sql: Sql, place: UsagePlace, lines: readonly PricedUsage[]): Query {
   return sql`
+    with inserted as (
     insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_usd, key_source, workflow_id, run_id, node_run_id, attempt_id, test, dedupe_key)
     select u.id, ${place.workspaceId}::uuid, u.category, u.meter, u.provider, u.model, u.quantity, u.micro_usd, u.key_source,
       ${place.workflowId}::uuid, ${place.runId}::uuid, ${place.nodeRunId}::uuid, a.id, ${place.test}::boolean, a.id::text || ':' || u.seq
@@ -44,7 +47,10 @@ export function insertUsage(sql: Sql, place: UsagePlace, lines: readonly PricedU
       ${lines.map((l) => l.microUsd)}::bigint[], ${lines.map((l) => l.key_source)}::text[], ${lines.map((l) => l.seq)}::int[])
       as u(id, category, meter, provider, model, quantity, micro_usd, key_source, seq)
     where a.node_run_id = ${place.nodeRunId}::uuid and a.attempt = ${place.attempt}::int
-    on conflict (dedupe_key) do nothing`;
+    on conflict (dedupe_key) do nothing
+    returning micro_usd)
+    update node_runs set micro_usd = micro_usd + (select sum(micro_usd) from inserted)
+    where id = ${place.nodeRunId}::uuid and exists (select 1 from inserted)`;
 }
 
 /**
@@ -143,11 +149,15 @@ export async function chargeNodeRunFee(sql: Sql, redis: CreditRedis | null, plac
   return "charged";
 }
 
-/** The fee's row of `usage_events` (`dedupe_key` = `node_run:<nodeRunId>`), written with the attempt that called the node. */
+/** The fee's row of `usage_events` (`dedupe_key` = `node_run:<nodeRunId>`), written with the attempt that called the node; added to `node_runs.micro_usd` once, as in `insertUsage`. */
 export function insertNodeRunFee(sql: Sql, place: UsagePlace, fee: { microUsd: number; category: string }): Query {
   return sql`
+    with inserted as (
     insert into usage_events (id, workspace_id, category, meter, provider, model, quantity, micro_usd, key_source, workflow_id, run_id, node_run_id, test, dedupe_key)
     values (${uuidv7()}::uuid, ${place.workspaceId}::uuid, ${fee.category}, ${NODE_RUN_METER}, '', '', 1, ${fee.microUsd}::bigint, null,
       ${place.workflowId}::uuid, ${place.runId}::uuid, ${place.nodeRunId}::uuid, false, ${`node_run:${place.nodeRunId}`})
-    on conflict (dedupe_key) do nothing`;
+    on conflict (dedupe_key) do nothing
+    returning micro_usd)
+    update node_runs set micro_usd = micro_usd + (select sum(micro_usd) from inserted)
+    where id = ${place.nodeRunId}::uuid and exists (select 1 from inserted)`;
 }
