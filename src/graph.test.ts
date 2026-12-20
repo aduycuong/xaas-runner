@@ -178,12 +178,21 @@ test("expressions are JSONata: concatenation, conditions, functions, constructor
   assert.equal(await resolveValue('Total: {{ $string($sum(nodes.a.output.items.price)) & " VND" }}', scope), "Total: 30 VND");
 });
 
+test("expressions: a group of many keys is not mistaken for deep nesting; deep recursion still stops", async () => {
+  // JSONata evaluates group values in parallel: 1,000 keys keep about 1,000 steps open side by side.
+  const items = Array.from({ length: 1_000 }, (_, i) => ({ id: `k${i}`, n: i }));
+  const index = (await resolveValue("{{ input.items{id: n} }}", { ...scope, input: { items } })) as Record<string, number>;
+  assert.equal(Object.keys(index).length, 1_000);
+  assert.equal(index.k999, 999);
+  await assert.rejects(resolveValue("{{ ($f := function($n) { $f($n + 1) + 1 }; $f(0)) }}", scope), /open at once/);
+});
+
 test("expressions: syntax and evaluation errors, and what an expression reads", async () => {
   assert.throws(() => parseExpression("input.name &"), /cannot be read/);
   assert.throws(() => parseExpression('input.nope | default("n/a")'), /cannot be read/);
   assert.throws(() => parseExpression("trigger.headers.x-event"), /Unknown source "event"/);
   await assert.rejects(resolveValue('{{ $number("abc") }}', scope), /failed/);
-  await assert.rejects(resolveValue('{{ ($f := function($x) { $f($x) }; $f(1)) }}', scope), /steps|deeper|failed/);
+  await assert.rejects(resolveValue('{{ ($f := function($x) { $f($x) }; $f(1)) }}', scope), /steps|open at once|failed/);
   assert.deepEqual(parseExpression('$join(nodes.a.output.items[price > 1].name, ", ") & input.who'), [
     { root: "nodes", segments: ["a", "output", "items"] },
     { root: "input", segments: ["who"] },

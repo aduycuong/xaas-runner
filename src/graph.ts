@@ -258,9 +258,15 @@ export type ExpressionRef = { root: string; segments: (string | number)[] };
 export type TemplatePart = { kind: "text"; text: string } | { kind: "expr"; source: string };
 
 const ROOTS = ["input", "trigger", "nodes", "run", "vars"];
-/** Evaluation steps and nesting allowed for one expression (Workers stop the clock during CPU work, so steps, not time). */
+/** Evaluation steps allowed for one expression (Workers stop the clock during CPU work, so steps, not time). */
 const MAX_STEPS = 100_000;
-const MAX_DEPTH = 200;
+/**
+ * Evaluation steps open at once, against runaway recursion (each open step holds about 2 KB, so 5,000 is about 10 MB).
+ * Not a nesting depth: JSONata evaluates array items and group values in parallel (Promise.all), so `items{id: $}`
+ * over N keys keeps about N steps open side by side. One shared counter cannot tell siblings from nesting, so the
+ * limit is sized for memory, which is what both cost.
+ */
+const MAX_OPEN = 5_000;
 const ENTRY_HOOK = Symbol.for("jsonata.__evaluate_entry");
 const EXIT_HOOK = Symbol.for("jsonata.__evaluate_exit");
 
@@ -467,15 +473,15 @@ export type ResolveMode = "strict" | "optional" | "lenient";
 async function evaluateToken(source: string, scope: Scope, mode: ResolveMode): Promise<unknown> {
   const { expression } = compile(source);
   let steps = 0;
-  let depth = 0;
+  let open = 0;
   expression.assign(ENTRY_HOOK as unknown as string, () => {
     steps++;
-    depth++;
+    open++;
     if (steps > MAX_STEPS) throw { code: "BUDGET", message: `The expression took more than ${MAX_STEPS} steps.` };
-    if (depth > MAX_DEPTH) throw { code: "BUDGET", message: `The expression nested deeper than ${MAX_DEPTH} levels.` };
+    if (open > MAX_OPEN) throw { code: "BUDGET", message: `The expression had more than ${MAX_OPEN} steps open at once (runaway recursion?)` };
   });
   expression.assign(EXIT_HOOK as unknown as string, () => {
-    depth--;
+    open--;
   });
   let value: unknown;
   try {
