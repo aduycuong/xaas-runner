@@ -1,7 +1,8 @@
 // Node `core.emit_event` (milestone 20): a node the runner does itself (transport `runner`), with no Worker. It hands the
 // event to the ingress (`POST /internal/events/emit`, signed with CALLBACK_SIGNING_KEY), which starts every `custom`
 // trigger of the workspace listening to the name in the run's environment and answers with what each one did; that
-// answer is the node's output. Its manifest and docs: `runner/nodes/core-emit-event/`.
+// answer is the node's output. A trigger that lost the event (loop, full queue, input that does not fit) fails the node.
+// Its manifest and docs: `runner/nodes/core-emit-event/`.
 //
 // The ingress reads the workspace, the environment and the chain of runs from the database by `runId` and `nodeRunId`:
 // only the name and the payload come from the workflow. `nodeRunId` is also the id of the emit, the same for every
@@ -51,6 +52,33 @@ export async function signEmit(key: string, timestamp: number, body: string): Pr
 
 const failed = (status: number, code: string, message: string, retryable = false): NodeOutcome => ({ kind: "response", status, body: { error: { code, message, retryable } } });
 
+/**
+ * Why a listening trigger lost the event, in words. Only the reasons nobody chose: a filter that does not match, a trigger
+ * that skips when its workflow is full and a paused workflow are what their owner set, so they do not fail the node.
+ */
+const LOST: Record<string, string> = {
+  loop_detected: "the workflow already ran earlier in this chain of runs, or the chain is too long",
+  queue_full: "the workflow is at its max active runs and its queue is full",
+  invalid_input: "the input made from the event does not fit the workflow's input schema",
+  credits_exhausted: "the workspace has no credits left",
+};
+
+/** The error of an emit some listening triggers lost, or null when none did. A full queue is worth another attempt. Pure. */
+export function undelivered(event: string, answer: Record<string, unknown>): { message: string; retryable: boolean } | null {
+  const triggers = Array.isArray(answer.triggers) ? answer.triggers.filter(isRecord) : [];
+  const lost = triggers.filter((item) => item.outcome !== "fired" && typeof item.reason === "string" && Object.hasOwn(LOST, item.reason));
+  if (!lost.length) return null;
+  const nameOf = (value: unknown) => (isRecord(value) && typeof value.name === "string" ? value.name : "?");
+  const lines = lost.map((item) => {
+    const problems = Array.isArray(item.problems) && item.problems.length ? ` ${JSON.stringify(item.problems).slice(0, 500)}` : "";
+    return `"${nameOf(item.workflow)}" (trigger "${nameOf(item.trigger)}"): ${LOST[String(item.reason)]} (${item.reason})${problems}`;
+  });
+  return {
+    message: `Event "${event}" did not start ${lost.length} of the ${triggers.length} workflows listening to it. ${lines.join("; ")}.`,
+    retryable: lost.some((item) => item.reason === "queue_full"),
+  };
+}
+
 export type EmitEnv = { INGRESS_URL?: string; CALLBACK_SIGNING_KEY?: string };
 
 /** Runs `core.emit_event` for one attempt: the envelope the runner built (`envelopeFor`) in, a node answer out. */
@@ -84,7 +112,11 @@ export async function emitEvent(env: EmitEnv, call: NodeCall, fetcher: typeof fe
     return { kind: "network", message: error instanceof Error ? error.message : "The ingress could not be reached." };
   }
   const answer: unknown = await response.json().catch(() => null);
-  if (response.ok && isRecord(answer)) return { kind: "response", status: 200, body: { output: answer } };
+  if (response.ok && isRecord(answer)) {
+    // A lost event fails the node, so the run shows it. The triggers that did start keep their runs, also on a retry.
+    const lost = undelivered(input.value.event, answer);
+    return lost ? failed(409, "EVENT_NOT_DELIVERED", lost.message, lost.retryable) : { kind: "response", status: 200, body: { output: answer } };
+  }
   const reported = isRecord(answer) && typeof answer.error === "string" ? answer.error : `HTTP_${response.status}`;
   // The ingress failing (5xx, a lost answer) is worth another attempt; a refusal (4xx) is not.
   return failed(response.ok ? 502 : response.status,`INGRESS_${reported.toUpperCase()}`, `The ingress answered ${response.status} (${reported}).`, response.status >= 500 || response.status === 429);

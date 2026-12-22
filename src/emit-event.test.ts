@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { emitEvent, MAX_PAYLOAD_BYTES, readEmitInput, signEmit } from "./emit-event";
+import { emitEvent, MAX_PAYLOAD_BYTES, readEmitInput, signEmit, undelivered } from "./emit-event";
 import { judgeNodeOutcome } from "./logic";
 
 const env = { INGRESS_URL: "https://ingress.test/", CALLBACK_SIGNING_KEY: "k" };
@@ -59,4 +59,27 @@ test("emit: a bad input or a refusal is final, an ingress failure is retried", a
   const offline = await emitEvent(env, call({ event: "x" }), (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch);
   assert.equal(offline.kind, "network");
   assert.equal((await emitEvent({}, call({ event: "x" }))).kind, "unavailable");
+});
+
+test("emit: a trigger that lost the event fails the node; what its owner chose does not", async () => {
+  const trigger = (outcome: string, reason: string | null, name = "Link") => ({ trigger: { id: "t", name: "on link" }, workflow: { id: "w", slug: "link", name }, outcome, reason, run: null });
+  const answering = (triggers: unknown[]) => (async () => new Response(JSON.stringify({ event: "x", started: 0, triggers }), { status: 200 })) as unknown as typeof fetch;
+  const run = async (triggers: unknown[]) => judgeNodeOutcome(await emitEvent(env, call({ event: "x" }), answering(triggers)));
+
+  for (const fine of [trigger("fired", null), trigger("fired", "queued"), trigger("fired", "already_started"), trigger("rejected", "filter_not_matched"), trigger("skipped", "already_running"), trigger("skipped", "workflow_not_active"), trigger("skipped", "trigger_disabled")]) {
+    assert.equal((await run([fine])).ok, true, String(fine.reason));
+  }
+  assert.equal((await run([])).ok, true);
+
+  const loop = await run([trigger("fired", null, "Other"), trigger("skipped", "loop_detected")]);
+  assert.ok(!loop.ok);
+  assert.equal(loop.error.code, "EVENT_NOT_DELIVERED");
+  assert.equal(loop.retryable, false);
+  assert.match(loop.error.message, /did not start 1 of the 2 workflows.*"Link" \(trigger "on link"\).*loop_detected/);
+
+  const full = await run([trigger("rejected", "queue_full")]);
+  assert.equal(!full.ok && full.retryable, true);
+  const invalid = undelivered("x", { triggers: [{ ...trigger("rejected", "invalid_input"), problems: [{ path: "job_file" }] }] });
+  assert.match(invalid?.message ?? "", /invalid_input.*job_file/);
+  assert.equal(invalid?.retryable, false);
 });

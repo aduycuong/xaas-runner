@@ -4,7 +4,7 @@
   "name": "Emit event",
   "category": "Core",
   "tags": ["event", "publish", "pubsub", "chain", "workflow"],
-  "description": "Emits a named event with a payload: every custom event trigger of the workspace listening to that name, in this run's environment, starts its workflow.",
+  "description": "Emits a named event with a payload: every custom event trigger of the workspace listening to that name, in this run's environment, starts its workflow. Fails when a listening workflow loses the event (loop, full queue, input that does not fit).",
   "mode": "sync",
   "timeout_ms": 30000,
   "retry": { "max_attempts": 3, "backoff": "exponential", "base_delay_ms": 1000 },
