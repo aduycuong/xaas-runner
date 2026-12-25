@@ -606,3 +606,21 @@ test("validateGraph: a cycle points to Loop until", () => {
   const issues = validateGraph({ nodes: [trigger(), action("a"), action("b")], edges: [edge("t", "a"), edge("a", "b"), edge("b", "a")] }).issues;
   assert.ok(issues.some((issue) => /cycle through "a", "b".*Loop until/.test(issue.message)), JSON.stringify(issues));
 });
+
+test("a switch case may be named like the output of a For each or a Loop", async () => {
+  const g = validateGraph({
+    nodes: [
+      trigger(),
+      { id: "pick", type: "switch", data: { value: "{{ input.mode }}", cases: [{ id: "each", op: "equals", right: "each" }, { id: "round", op: "equals", right: "round" }], fallback: false } },
+      action("a"), action("a2"), action("b"),
+    ],
+    edges: [edge("t", "pick"), edge("pick", "a", "each"), edge("a", "a2"), edge("pick", "b", "round")],
+  });
+  assert.deepEqual(g.issues, []);
+  const graph = g.graph as Graph;
+  assert.equal(loopOf(graph).size + roundOf(graph).size, 0);
+  const outer = outerGraph(graph);
+  assert.equal(outer.edges.length, 4);
+  assert.deepEqual((await simulate(outer, { mode: "each" })).status, { t: "succeeded", pick: "succeeded", a: "succeeded", a2: "succeeded", b: "skipped" });
+  assert.deepEqual((await simulate(outer, { mode: "round" })).status, { t: "succeeded", pick: "succeeded", a: "skipped", a2: "skipped", b: "succeeded" });
+});
