@@ -701,6 +701,14 @@ function expressionsOf(node: GraphNode): unknown[] {
 
 const isGather = (node: GraphNode | undefined): boolean => node?.type === "merge" && node.data.mode === "gather";
 
+/** Whether an edge leaves a For each by its `each` output. A Switch case may have the same id, so the name alone does not tell. */
+export const isItemEdge = (graph: Pick<Graph, "nodes">, edge: Pick<GraphEdge, "source" | "sourceHandle">): boolean =>
+  edge.sourceHandle === "each" && graph.nodes.some((node) => node.id === edge.source && node.type === "for_each");
+
+/** Whether an edge leaves a Loop by its `round` output (a Switch case may have the same id). */
+export const isRoundEdge = (graph: Pick<Graph, "nodes">, edge: Pick<GraphEdge, "source" | "sourceHandle">): boolean =>
+  edge.sourceHandle === "round" && graph.nodes.some((node) => node.id === edge.source && node.type === "loop");
+
 /**
  * The per-item branch of every For each: each node reached from its `each` output, up to (not including) a Merge in
  * `gather` mode, mapped to the id of the For each. These nodes run once per item. Without a gather the branch runs to the end.
@@ -709,7 +717,7 @@ export function loopOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, strin
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const loop = new Map<string, string>();
   for (const start of graph.edges) {
-    if (start.sourceHandle !== "each" || byId.get(start.source)?.type !== "for_each") continue;
+    if (!isItemEdge(graph, start)) continue;
     const walk = [start.target];
     while (walk.length) {
       const id = walk.shift() as string;
@@ -731,7 +739,7 @@ export function outerGraph(graph: Graph): Graph {
   const inside = (id: string) => loop.has(id) || round.has(id);
   const edges: GraphEdge[] = [];
   for (const edge of graph.edges) {
-    if (inside(edge.target) || edge.sourceHandle === "each" || edge.sourceHandle === "round") continue;
+    if (inside(edge.target) || isItemEdge(graph, edge) || isRoundEdge(graph, edge)) continue;
     // From a per-item branch into its gather, or from a round into its Until: from the For each / Loop, once it has ended.
     const container = loop.get(edge.source) ?? round.get(edge.source);
     if (container) edges.push({ ...edge, source: container, sourceHandle: "out" });
@@ -775,7 +783,7 @@ export function roundOf(graph: Pick<Graph, "nodes" | "edges">): Map<string, stri
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const round = new Map<string, string>();
   for (const start of graph.edges) {
-    if (start.sourceHandle !== "round" || byId.get(start.source)?.type !== "loop") continue;
+    if (!isRoundEdge(graph, start)) continue;
     const walk = [start.target];
     while (walk.length) {
       const id = walk.shift() as string;
@@ -871,7 +879,7 @@ export function validateGraph(input: unknown): { graph: Graph | null; issues: Is
       if (node.data.mode === "first") add(node.id, "nodes", `Merge "${node.id}": "first to finish" is not supported yet.`);
     }
     if (node.type === "merge" && node.data.mode === "gather") {
-      const from = ins[0] && (loop.get(ins[0].source) ?? (ins[0].sourceHandle === "each" ? ins[0].source : undefined));
+      const from = ins[0] && (loop.get(ins[0].source) ?? (isItemEdge(graph, ins[0]) ? ins[0].source : undefined));
       if (ins.length !== 1 || !from) add(node.id, "nodes", `Merge "${node.id}" gathers items: it needs exactly one incoming edge, from a node of the per-item branch of a For each.`);
     }
     if (node.type === "for_each" && loop.has(node.id)) {
