@@ -1,0 +1,61 @@
+{
+  "key": "core.run_workflow",
+  "version": "1.0.0",
+  "name": "Run workflow",
+  "category": "Core",
+  "tags": ["subworkflow", "child", "call", "reuse", "wait", "workflow"],
+  "description": "Runs another workflow of this workspace (its published version, in this run's environment), waits for it to end and gives its output. Fails when that run fails or is cancelled. When this run ends or is cancelled, the run it waits for is cancelled too. To start workflows without waiting, use Emit event.",
+  "mode": "async",
+  "timeout_ms": 30000,
+  "retry": { "max_attempts": 1, "backoff": "exponential", "base_delay_ms": 2000 },
+  "async": { "completion": "callback", "max_wait_ms": 3600000, "callback_handler": true },
+  "resources": [],
+  "cache": false,
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "workflow": {
+        "type": "string",
+        "title": "Workflow",
+        "description": "Id of the workflow to run. It must be published and not paused when this node runs.",
+        "minLength": 1,
+        "x-fixed": true,
+        "x-widget": "workflow"
+      },
+      "input": {
+        "type": "object",
+        "title": "Input",
+        "description": "The input of the run, {{ input }} in that workflow. A JSON object that fits its input schema, at most 256 KB.",
+        "additionalProperties": true,
+        "default": {},
+        "x-widget": "workflow-input"
+      },
+      "output_schema": {
+        "type": "object",
+        "title": "Output schema",
+        "description": "JSON Schema of the workflow's output, so later nodes know its fields. The editor fills it in when the workflow is chosen; it does not change what the node returns.",
+        "additionalProperties": {},
+        "x-fixed": true,
+        "x-widget": "workflow-output"
+      }
+    },
+    "required": ["workflow"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "run": {
+        "type": "object",
+        "description": "The run this node waited for.",
+        "properties": { "id": { "type": "string" }, "no": { "type": "integer" } },
+        "required": ["id", "no"]
+      },
+      "output": {
+        "description": "Output of that run: the output of its last action node that finished.",
+        "x-schema-from": "output_schema"
+      }
+    },
+    "required": ["run", "output"]
+  }
+}

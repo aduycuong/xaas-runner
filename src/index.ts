@@ -30,6 +30,7 @@ import { emitEvent, RUNNER_NODES } from "./emit-event";
 import { bindingName } from "./logic";
 import { notifyCacheWaiters, publishRunFinished, publishRunNode } from "./notify";
 import { orchestrate, type Deps } from "./orchestrate";
+import { RUN_WORKFLOW_KEY, RUN_WORKFLOW_SCRIPT, runWorkflowNode } from "./run-workflow";
 import { createRealtime, runEvents, type Realtime, type RtdbEnv } from "./rtdb";
 import { createTiming } from "./timing";
 
@@ -76,12 +77,13 @@ type NodeFetcher = { fetch: (input: string, init?: RequestInit) => Promise<Respo
 /**
  * The one place that decides how a node Worker is reached. Moving to a dispatch namespace
  * (Workers for Platforms) only changes this function. A node of transport `runner` has no Worker:
- * the runner does its work here (`emit-event.ts`).
+ * the runner does its work here (`emit-event.ts`, `run-workflow.ts`).
  */
-function createCallNode(env: Record<string, unknown>): CallNode {
+function createCallNode(env: Record<string, unknown>, sql: Sql): CallNode {
   return async (call) => {
     if (call.transport === "runner") {
       if (call.scriptName === "runner-core-emit-event-v1-0-0" && (call.path ?? "/") === "/") return emitEvent(env as Bindings, call);
+      if (call.scriptName === RUN_WORKFLOW_SCRIPT) return runWorkflowNode(env as Bindings, sql, call);
       return { kind: "unavailable", message: `The runner does not know node "${call.scriptName}".` };
     }
     const binding = call.transport === "service_binding" ? env[bindingName(call.scriptName)] : undefined;
@@ -114,8 +116,10 @@ function runDeps(env: Bindings, { sql, rt, runId, plan, callNode, waitUntil }: R
   const events = plan.ok ? runEvents(rt, { runId, ...plan.info }) : null;
   const endRun = (status: "succeeded" | "failed") => {
     events?.runEnded(status);
-    // A test run starts nothing else: no queue to advance, no event trigger to fire.
-    if (!plan.ok || !plan.info.test) waitUntil(publishRunFinished(env, runId));
+    // A test run starts nothing else: no queue to advance, no event trigger to fire. Only the real runs its Run workflow
+    // nodes may still wait for must hear that it ended.
+    const callsWorkflows = plan.ok && plan.graph.nodes.some((node) => node.type === "action" && node.data.nodeKey === RUN_WORKFLOW_KEY);
+    if (!plan.ok || !plan.info.test || callsWorkflows) waitUntil(publishRunFinished(env, runId));
   };
   // A node starts (or an async node starts waiting): the status callbacks that follow nodes hear of it, at most every 5 s.
   const nodeStarted = () => {
@@ -265,7 +269,7 @@ app.post("/run/v4", async (c, next) => {
 app.post("/run/v4", async (c) => {
   const timing = createTiming();
   const sql = timing.sql(connect(databaseUrl(c.env)));
-  const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>));
+  const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>, sql));
   // Realtime writes happen in the background; they never slow a step or fail it.
   const rt = createRealtime(c.env, (promise) => c.executionCtx.waitUntil(promise));
   const waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
@@ -332,7 +336,7 @@ app.post("/run/call", async (c) => {
     if (!(await claimCall(sql, runId))) return c.json({ error: "run_not_startable" }, 409);
     timing.functionStarted();
     const rt = createRealtime(c.env, waitUntil);
-    const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>));
+    const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>, sql));
     const run: { end?: (status: "succeeded" | "failed") => void } = {};
     const work = (async () => {
       const plan = await steps.step("load", () => timing.step("load", () => loadRun(sql, runId)));

@@ -12,7 +12,7 @@ import type { NodeCall } from "./engine";
 import type { NodeOutcome } from "./logic";
 
 /** Names of the nodes the runner does itself (`node_versions.script_name` with transport `runner`). */
-export const RUNNER_NODES = new Set(["runner-core-emit-event-v1-0-0"]);
+export const RUNNER_NODES = new Set(["runner-core-emit-event-v1-0-0", "runner-core-run-workflow-v1-0-0"]);
 
 /** Largest payload, as JSON: each run it starts keeps it in `runs.trigger_data`. */
 export const MAX_PAYLOAD_BYTES = 256 * 1024;

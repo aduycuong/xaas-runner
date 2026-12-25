@@ -1555,7 +1555,11 @@ export async function completeAsyncAttempt(
   if (replayed) return replayed;
 
   let verdict: NodeVerdict;
-  if (!row.callback_at || !row.callback) {
+  const timedOutVersion = timedOut && !row.callback_at && plan.callbackHandler ? await loadVersion(sql, scope.node) : null;
+  if (timedOutVersion?.transport === "runner") {
+    // A node the runner does itself is told that its time is up: it may find the result after all, or stop the work.
+    verdict = judgeNodeOutcome(await callAgain(callNode, scope, timedOutVersion, row, attempt, plan, "/timeout", "POST", {}));
+  } else if (!row.callback_at || !row.callback) {
     verdict = timedOut
       ? { ok: false, retryable: true, httpStatus: null, error: { code: "TIMEOUT", message: `No callback came within ${Math.round(plan.maxWaitMs / 1000)} s.` } }
       : { ok: false, retryable: true, httpStatus: null, error: { code: "CALLBACK_MISSING", message: "The run was woken without a recorded callback." } };
