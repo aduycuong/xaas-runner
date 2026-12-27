@@ -201,8 +201,14 @@ export type ActionEnv = {
 // Test runs (started from the editor on the draft)
 // ---------------------------------------------------------------------------
 
-/** `runs.test`: set for a run started from the editor. `nodeId` limits it to one node; `outputs` is what the nodes before it produced. */
-export type TestSpec = { nodeId?: string; outputs?: Record<string, unknown> } | null;
+/** Where the output of a node before the tested one is: its pin in the draft, or a node run of an earlier test. */
+export type TestOutputRef = { pin: true } | { nodeRunId: string };
+
+/**
+ * `runs.test`: set for a run started from the editor. `nodeId` limits it to one node; `outputRefs` says where the outputs it
+ * reads are, and `readRun` puts them in `outputs` (sent whole by an app from before `outputRefs`).
+ */
+export type TestSpec = { nodeId?: string; outputs?: Record<string, unknown>; outputRefs?: Record<string, TestOutputRef> } | null;
 
 /** One pinned output of the draft: `workflow_versions.pins[nodeId]`. */
 export type Pins = Record<string, { output?: unknown } | undefined>;
@@ -223,7 +229,7 @@ export function graphOfRun(definition: unknown, test: TestSpec): { graph: Graph 
   if (!target || target.type === "trigger") return { graph: null, message: `Node "${test.nodeId}" is not in the draft.` };
   const nodes = trigger ? [trigger, target] : [target];
   const reduced = { nodes, edges: trigger ? [{ source: trigger.id, sourceHandle: "out", target: target.id, targetHandle: "in" }] : [] };
-  // Not validated as a whole: the node reads nodes that are not in this graph, their outputs come with the run (`test.outputs`).
+  // Not validated as a whole: the node reads nodes that are not in this graph, their outputs are read by `readTestOutputs`.
   return { graph: graphSchema.parse(reduced) };
 }
 
@@ -354,6 +360,28 @@ function requiredInputs(version: VersionRow | null): string[] | undefined {
   return [...new Set([...names, ...Object.keys(properties).filter((name) => properties[name]?.["x-strict"] === true)])];
 }
 
+/**
+ * The outputs a one-node test reads, from its `outputRefs`. A node run counts only when it is of a test of the same workflow. A
+ * For each gives `{ item, index }` of its first item: what the nodes of its loop see. A pin or node run that is gone is
+ * left out, so the expression that needs it fails with "has no value".
+ */
+export async function readTestOutputs(sql: Sql, workflowId: string, test: TestSpec, pins: Pins | null): Promise<Record<string, unknown>> {
+  const outputs: Record<string, unknown> = { ...test?.outputs };
+  const nodeRunIds = new Map<string, string>();
+  for (const [nodeId, ref] of Object.entries(test?.outputRefs ?? {})) {
+    if ("nodeRunId" in ref) nodeRunIds.set(nodeId, ref.nodeRunId);
+    else if (pins?.[nodeId] !== undefined) outputs[nodeId] = pins[nodeId]?.output ?? null;
+  }
+  if (nodeRunIds.size === 0) return outputs;
+  const rows = await sql`
+    select nr.id, case when nr.node_type = 'for_each' then jsonb_build_object('item', nr.input->'items'->0, 'index', 0) else nr.output end as output
+    from node_runs nr join runs r on r.id = nr.run_id
+    where nr.id = any(${[...nodeRunIds.values()]}::uuid[]) and r.workflow_id = ${workflowId}::uuid and r.test is not null`;
+  const byId = new Map(rows.map((row) => [row.id as string, row.output as unknown]));
+  for (const [nodeId, id] of nodeRunIds) if (byId.has(id)) outputs[nodeId] = byId.get(id);
+  return outputs;
+}
+
 async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
   const [runs, nodeRuns] = await sql.transaction([
     sql`select r.workspace_id, r.workflow_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
@@ -366,7 +394,8 @@ async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns
   const run = runs[0] as unknown as Omit<RunRow, "vars">;
   const names = [...new Set([...variableNames([run.definition, run.test]), ...folderVariableNames(run.definition)])].sort();
   const vars = await readVariables(sql, run.workspace_id, run.env, names);
-  return { run: { ...run, vars }, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
+  const test = run.test?.outputRefs ? { ...run.test, outputs: await readTestOutputs(sql, run.workflow_id, run.test, run.pins) } : run.test;
+  return { run: { ...run, test, vars }, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
 }
 
 /**
