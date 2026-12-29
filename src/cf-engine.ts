@@ -6,7 +6,7 @@
 // from the top, and finds the results of its steps by name. An instance keeps the code it started with.
 
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { engineFailure, engineSteps, isAlreadyStarted, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";
+import { engineFailure, engineSteps, isAlreadyStarted, isEngineAbort, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";
 import { connect, databaseUrl, type Sql } from "./db";
 import { failRun, loadRun, type RunPlan } from "./engine";
 import { publishRunFinished } from "./notify";
@@ -63,7 +63,7 @@ export class RunEngine extends WorkflowEntrypoint<Bindings, { runId: string }> {
       await orchestrate(loaded, { ...steps, ...doing } as unknown as Deps);
     } catch (error) {
       // Not in a step: the reason may be that no step is left.
-      await endFailed(this.env, waitUntil, runId, plan, error);
+      if (!isEngineAbort(error)) await endFailed(this.env, waitUntil, runId, plan, error);
       throw error;
     }
   }

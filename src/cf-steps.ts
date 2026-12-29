@@ -56,6 +56,12 @@ export function engineFailure(error: unknown): StoredError {
   return { code: "ENGINE_FAILURE", message };
 }
 
+/**
+ * Cloudflare ends this execution itself: the run was stopped (`Aborting engine: User called terminate`), or the instance
+ * goes on elsewhere. The run did not fail: who stopped it says how it ended, and the sweep finds one left behind.
+ */
+export const isEngineAbort = (error: unknown) => /aborting engine/i.test(error instanceof Error ? error.message : String(error));
+
 /** What Cloudflare says of an instance that will do nothing more. */
 export const isOver = (status: string) => status === "complete" || status === "errored" || status === "terminated";
 /** `create` with the id of an instance there already is: the run was handed over before. */

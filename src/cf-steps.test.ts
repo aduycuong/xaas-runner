@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { engineFailure, engineSteps, isAlreadyStarted, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";
+import { engineFailure, engineSteps, isAlreadyStarted, isEngineAbort, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";
 
 /** An engine that keeps what it was asked. `event`: what waiting for one does. */
 function fakeStep(event: () => Promise<unknown> = async () => ({})) {
@@ -62,4 +62,10 @@ test("what Cloudflare says of an instance", () => {
   assert.ok(isAlreadyStarted(new Error("instance.already_exists")));
   assert.ok(isUnknownInstance(new Error("instance.not_found")));
   assert.ok(!isUnknownInstance(new Error("Network connection lost.")));
+});
+
+test("a run that was stopped is not taken for a failed one", () => {
+  assert.ok(isEngineAbort(new Error("Aborting engine: User called terminate")));
+  assert.ok(!isEngineAbort(new Error("Worker exceeded memory limit.")));
+  assert.ok(!isEngineAbort(new Error("The limit of 25000 steps was reached")));
 });
