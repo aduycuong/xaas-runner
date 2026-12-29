@@ -44,6 +44,7 @@ import {
   variableValue,
   type StoredError,
 } from "./graph";
+import { cacheEventId } from "./notify";
 import { CACHE_KEY_TIMEOUT_MS, CACHE_WAIT_MAX_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
 import {
   cacheWindow,
@@ -77,10 +78,11 @@ export type AsyncPlan = {
 };
 
 /** Upstash settings of the step that runs one action node; `async` for an async node. */
-export type PlanNode = { retries: number; retryDelay: string; async?: AsyncPlan };
+/** `retryDelay` is the wait before a retry for Upstash (`/run/v4`); `backoff` and `baseDelayMs` the same for Cloudflare Workflows. */
+export type PlanNode = { retries: number; retryDelay: string; backoff: string; baseDelayMs: number; async?: AsyncPlan };
 
 /** Upstash settings of every step of an async node: its attempts are counted by the runner, these only cover failures around the call. */
-export const ASYNC_STEP: PlanNode = { retries: 2, retryDelay: "2000 * (1 + retried)" };
+export const ASYNC_STEP: PlanNode = { retries: 2, retryDelay: "2000 * (1 + retried)", backoff: "linear", baseDelayMs: 2_000 };
 
 /** A callback URL stays valid this long after the attempt's max wait, for a callback that arrives at the last moment. */
 const CALLBACK_URL_GRACE_S = 3600;
@@ -125,7 +127,7 @@ export class NodeAttemptError extends Error {
 
 /** Upstash retries on top of a node's own attempts, for failures around the call (database, network). */
 const INFRA_RETRIES = 2;
-const BUILT_IN_STEP: PlanNode = { retries: 3, retryDelay: "1000 * (1 + retried)" };
+const BUILT_IN_STEP: PlanNode = { retries: 3, retryDelay: "1000 * (1 + retried)", backoff: "linear", baseDelayMs: 1_000 };
 /** Largest response kept in `attempts.response`; a bigger one is replaced by a note. */
 const MAX_STORED_BYTES = 64 * 1024;
 
@@ -191,7 +193,7 @@ export const isCacheWait = (result: ActionStep): result is CacheWait => "cacheWa
 export type ActionEnv = {
   /** Signs the run tokens nodes show to xaas-resource-broker (`resource-token.ts`). */
   resourceTokenSecret: string;
-  /** Wakes the node runs waiting on a cache key (`notify` of Upstash). Best effort: they also look again on their own. */
+  /** Wakes the node runs waiting on a cache key (`cf-engine.ts`). Best effort: they also look again on their own. */
   notifyCache(eventId: string): void;
   /** Upstash Redis of the credit balance (`credit-store.ts`); null when not set up: usage is still written, the sweep settles it. */
   redis: CreditRedis | null;
@@ -301,7 +303,7 @@ export async function loadRun(sql: Sql, runId: string): Promise<RunPlan> {
       };
       continue;
     }
-    nodes[node.id] = { retries: Math.max(0, attempts - 1) + INFRA_RETRIES, retryDelay: retryDelay(version.retry_backoff, version.retry_base_delay_ms) };
+    nodes[node.id] = { retries: Math.max(0, attempts - 1) + INFRA_RETRIES, retryDelay: retryDelay(version.retry_backoff, version.retry_base_delay_ms), backoff: version.retry_backoff, baseDelayMs: version.retry_base_delay_ms };
   }
   return { ok: true, graph, nodes, info: { workspaceId: run.workspace_id, workflowId: run.workflow_id, no: Number(run.no), test: run.test != null, reportsNodes: Boolean(run.reports_nodes) } };
 }
@@ -382,13 +384,15 @@ export async function readTestOutputs(sql: Sql, workflowId: string, test: TestSp
   return outputs;
 }
 
-async function readRun(sql: Sql, runId: string): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
+async function readRun(sql: Sql, runId: string, iteration: number | null = null): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
   const [runs, nodeRuns] = await sql.transaction([
     sql`select r.workspace_id, r.workflow_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
         from runs r join workflows w on w.id = r.workflow_id join workflow_versions wv on wv.id = r.workflow_version_id
         where r.id = ${runId}`,
-    // `input` of a For each holds its items; other inputs are not needed between steps.
-    sql`select node_id, iteration, status, case when node_type = 'for_each' then input end as input, output, error from node_runs where run_id = ${runId}`,
+    // `input` of a For each holds its items; other inputs are not needed between steps. A step of one item (round) reads
+    // only the node runs outside loops and its own: reading every item's outputs at every step grows with the square of the loop.
+    sql`select node_id, iteration, status, case when node_type = 'for_each' then input end as input, output, error from node_runs
+        where run_id = ${runId} and (${iteration}::int is null or iteration is null or iteration = ${iteration}::int)`,
   ]);
   if (!runs[0]) return null;
   const run = runs[0] as unknown as Omit<RunRow, "vars">;
@@ -837,7 +841,7 @@ type ActionScope = {
 /** Reads the run and the node; ends the step when there is nothing to do (run gone, node gone, run over). */
 async function beginAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, skips: string[], at: At = null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
   const iteration = at?.iteration ?? null;
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, iteration);
   if (!read) return { ended: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
   const { run, nodeRuns } = read;
   const { graph } = graphOfRun(run.definition, run.test);
@@ -943,7 +947,7 @@ async function settleVerdict(
     ]);
     // The output went into the cache: wake the node runs waiting for it.
     const cached = written[skipRows.length + 1]?.[0]?.key;
-    if (typeof cached === "string") scope.env.notifyCache(await cacheEventId(scope, cached));
+    if (typeof cached === "string") scope.env.notifyCache(await cacheEventOf(scope, cached));
     return async () => ({ kind: "ok", end: { id: node.id, status }, nodeOutput: verdict.output });
   }
   const error = json(verdict.error);
@@ -1006,9 +1010,9 @@ function succeedNodeRun(sql: Sql, scope: ActionScope, nodeRunId: string, status:
 }
 
 /** The event node runs waiting on a cache key wait for. QStash takes letters, digits, `-`, `_` and `.` in it. */
-async function cacheEventId(scope: ActionScope, key: string): Promise<string> {
+async function cacheEventOf(scope: ActionScope, key: string): Promise<string> {
   const { run, node } = scope;
-  return `cache-${await hashCacheKey(`${run.workspace_id}|${node.data.nodeKey}|${node.data.version}|${run.env}|${key}`)}`;
+  return cacheEventId({ workspaceId: run.workspace_id, nodeKey: node.data.nodeKey, version: node.data.version, env: run.env, cacheKey: key });
 }
 
 /** How long attempt 1 of this node may spend on `POST /cache-key`; 0 when the node is not cached. */
@@ -1122,7 +1126,7 @@ async function claimCache(sql: Sql, scope: ActionScope, nodeRunId: string, key: 
     where c.workspace_id = ${ws}::uuid and c.node_key = ${nodeKey} and c.node_version = ${version} and c.env = ${run.env} and c.key = ${key}`;
   if (row?.fresh) return hit(row as { output: unknown; created_at: Date | string });
   const waitMs = Math.min(CACHE_WAIT_MAX_MS, Math.max(1_000, Math.round(Number(row?.lease_left_ms ?? 0))));
-  return { kind: "wait", eventId: await cacheEventId(scope, key), waitMs, ownerRunNo: row?.owner_run_no == null ? null : Number(row.owner_run_no) };
+  return { kind: "wait", eventId: await cacheEventOf(scope, key), waitMs, ownerRunNo: row?.owner_run_no == null ? null : Number(row.owner_run_no) };
 }
 
 /** A later attempt of the node run that holds the claim on its key: the claim holds for this attempt too. */

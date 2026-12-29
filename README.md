@@ -1,10 +1,11 @@
 # xaas-runner
 
-Worker chạy các run của XaaS Workflows. Upstash Workflow gọi `POST /run/v4` một lần cho mỗi step; runner đọc workflow từ database, gọi node qua service binding và ghi kết quả. Kiến trúc: `xaas-workflows/docs/kien-truc-upstash-cloudflare-hono.md`.
+Worker chạy các run của XaaS Workflows. Mỗi run là một instance của Cloudflare Workflows (`RunEngine`, `src/cf-engine.ts`), có id là id của run; runner đọc workflow từ database, gọi node qua service binding và ghi kết quả. Kiến trúc: `xaas-workflows/docs/kien-truc-upstash-cloudflare-hono.md`.
 
 | Route | Ai gọi | Xác thực |
 | --- | --- | --- |
-| `POST /run/v4` | Upstash Workflow | Chữ ký Upstash (signing keys) |
+| `POST /engine/start`, `event`, `stop`, `sweep` | Ingress: bắt đầu, đánh thức, dừng run; kết thúc run mà engine đã dừng | Chữ ký `CALLBACK_SIGNING_KEY` |
+| `POST /run/v4` | Upstash Workflow; chỉ giữ để quay lại engine cũ, sẽ gỡ | Chữ ký Upstash (signing keys) |
 | `POST /run/call` | Ingress, qua service binding: chạy cả run trong một request, tối đa 25 giây (`src/call.ts`) | HMAC bằng `CALLBACK_SIGNING_KEY` |
 | `GET /nodes/<tên Worker>/health` | Script deploy node | Bearer `RUNNER_ADMIN_TOKEN` |
 | `GET /health` | Uptime monitor | Không |
@@ -77,11 +78,10 @@ Không đặt `UPSTASH_WORKFLOW_URL` trên Cloudflare: biến đó chỉ dùng �
 npm run deploy
 ```
 
-Wrangler in ra URL của Worker, dạng `https://xaas-runner.<subdomain>.workers.dev`. Đây là giá trị của `RUNNER_URL`.
+Wrangler in ra URL của Worker, dạng `https://xaas-runner.<subdomain>.workers.dev`. Đây là giá trị của `RUNNER_URL` trong `.env` của app.
 
 5. Nối với các phần khác:
 
-- Đặt `RUNNER_URL` cho ingress (xem `../ingress/README.md`).
 - Trong `.env` của app: `RUNNER_URL` và `RUNNER_ADMIN_TOKEN`, để script deploy node kiểm tra được health.
 
 ### Kiểm tra sau khi deploy
@@ -114,7 +114,7 @@ npm run typecheck
 npm run deploy
 ```
 
-- Deploy không gây gián đoạn: request đang xử lý chạy xong trên bản cũ, và Upstash tự gọi lại nếu một step hỏng đúng lúc chuyển bản.
+- Deploy không gây gián đoạn: run đang chạy giữ code lúc nó bắt đầu, có thể nhiều ngày khi node chờ lâu. Đổi bảng hoặc API nội bộ phải tương thích với bản cũ cho tới khi các run đó xong.
 - Secret giữ nguyên qua các lần deploy; chỉ đặt lại khi đổi giá trị.
 - Thêm node hoặc version mới thì dùng script `nodes:deploy` ở repo app thay vì sửa `services` bằng tay. Script cũng ghi `../nodes.json`, là danh sách binding mà runner trên Cloudflare đang có.
 
@@ -123,7 +123,7 @@ npm run deploy
 Tên và thứ tự các step (`load`, `node:<id>`, `finish`) là giao kèo với những run đang chạy dở: một run đang chờ retry sẽ chạy tiếp bằng code mới nhưng dùng kết quả step cũ.
 
 - Được phép deploy thẳng: sửa logic bên trong một step, thêm route, thêm binding.
-- Đổi tên, bỏ hoặc đổi thứ tự step: thêm route mới (`/run/v5`), giữ `/run/v4` cho tới khi các run cũ chạy hết, và đổi `RUNNER_ROUTE` trong ingress.
+- Đổi tên, bỏ hoặc đổi thứ tự step: run đang chạy không bị ảnh hưởng vì nó giữ code cũ. Trong một bản, tên step phải cố định: instance thức dậy sẽ tìm lại kết quả theo tên.
 - For each (cột mốc 23) thêm step mới mà không đổi step cũ: `each:<id>`, các step của item có hậu tố `#<i>` (`node:<id>#<i>`, `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) và `each-end:<id>`. Đồ thị không có For each chạy đúng các step như trước, nên vẫn là `/run/v4`. Runner này cần cột `node_runs.iteration` và unique `(run_id, node_id, iteration)`: migrate trước khi deploy.
 - Loop until (cột mốc 33) cũng chỉ thêm step: `loop:<id>`, các step của vòng có hậu tố `#<vòng − 1>` như item của For each (`node:<id>#<i>`, `flow:<loop>#<i>:<n>`, …), `until:<until>#<i>` sau mỗi vòng (tính điều kiện, ghi bản ghi của vòng và output của Loop cho vòng sau) và `loop-end:<id>`. Các vòng chạy lần lượt; Until rẽ `done` / `exhausted` trong step flow của đồ thị ngoài. Vẫn là `/run/v4`, không cần migrate.
 
@@ -137,11 +137,11 @@ npx wrangler rollback
 npx wrangler tail
 ```
 
-Log cũng xem được trên dashboard Cloudflare (Workers → xaas-runner → Observability). Từng step của một run xem ở Upstash console, mục Workflow, theo run id `wfr_<id trong bảng runs>`.
+Log cũng xem được trên dashboard Cloudflare (Workers → xaas-runner → Observability). Từng step của một run xem ở dashboard Cloudflare, mục Workflows → `xaas-runs`, theo id trong bảng `runs`.
 
 ### Tên miền riêng (tùy chọn)
 
-Muốn dùng tên miền riêng thay cho `workers.dev`, thêm vào `wrangler.jsonc` rồi deploy lại, sau đó cập nhật `RUNNER_URL` ở ingress và app:
+Muốn dùng tên miền riêng thay cho `workers.dev`, thêm vào `wrangler.jsonc` rồi deploy lại, sau đó cập nhật `RUNNER_URL` ở app:
 
 ```jsonc
 "routes": [{ "pattern": "runner.example.com", "custom_domain": true }]
