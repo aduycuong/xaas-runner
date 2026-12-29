@@ -95,3 +95,11 @@ test("only a fresh request signed with the shared key is let in", async () => {
   assert.equal(await callSignatureValid("key", ts, signature, "{}", now + 120_000), false);
   assert.equal(await callSignatureValid("key", undefined, undefined, "{}", now), false);
 });
+
+test("a signature for a call is not good for the engine routes, nor the other way round", async () => {
+  const now = 1_800_000_000_000;
+  const [call, engine] = [await signCall("k", now / 1000, "{}"), await signCall("k", now / 1000, "{}", "run-engine")];
+  assert.ok(await callSignatureValid("k", String(now / 1000), engine, "{}", now, "run-engine"));
+  assert.ok(!(await callSignatureValid("k", String(now / 1000), call, "{}", now, "run-engine")));
+  assert.ok(!(await callSignatureValid("k", String(now / 1000), engine, "{}", now)));
+});

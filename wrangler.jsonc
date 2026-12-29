@@ -10,6 +10,9 @@
   "observability": { "enabled": true },
   // Warm connections to PlanetScale (cache off); used instead of DATABASE_URL. See the README of the workers folder.
   "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "c524d196b04e409ea2ad8d9888cde6f9" }],
+  // Runs (milestone 71): one instance per run (src/cf-engine.ts). Steps and subrequests are per run; the defaults are 10,000 each.
+  "workflows": [{ "name": "xaas-runs", "binding": "RUN_ENGINE", "class_name": "RunEngine", "limits": { "steps": 25000 } }],
+  "limits": { "subrequests": 200000 },
   // One binding per deployed node version. The binding name is the Worker name in upper case
   // with every other character turned into "_" (bindingName in src/logic.ts).
   // To add a node: deploy the node Worker first, add its binding here, then deploy the runner.

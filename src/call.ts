@@ -94,17 +94,20 @@ const encoder = new TextEncoder();
 /** How old a signed request may be, in seconds. */
 const MAX_SKEW_SECONDS = 60;
 
-/** Signature of a request of the ingress: hex HMAC-SHA256 of `run-call.<timestamp>.<body>` (ingress/src/call.ts, same code). */
-export async function signCall(key: string, timestamp: number, body: string): Promise<string> {
+/** What a signed request of the ingress is for: a signature of one is not good for the other. */
+export type CallPurpose = "run-call" | "run-engine";
+
+/** Signature of a request of the ingress: hex HMAC-SHA256 of `<purpose>.<timestamp>.<body>` (ingress/src/call.ts, same code). */
+export async function signCall(key: string, timestamp: number, body: string, purpose: CallPurpose = "run-call"): Promise<string> {
   const cryptoKey = await crypto.subtle.importKey("raw", encoder.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(`run-call.${timestamp}.${body}`)));
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(`${purpose}.${timestamp}.${body}`)));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function callSignatureValid(key: string, timestamp: string | undefined, signature: string | undefined, body: string, now = Date.now()): Promise<boolean> {
+export async function callSignatureValid(key: string, timestamp: string | undefined, signature: string | undefined, body: string, now = Date.now(), purpose: CallPurpose = "run-call"): Promise<boolean> {
   const seconds = Number(timestamp);
   if (!timestamp || !signature || !Number.isInteger(seconds) || Math.abs(now / 1000 - seconds) > MAX_SKEW_SECONDS) return false;
-  const expected = await signCall(key, seconds, body);
+  const expected = await signCall(key, seconds, body, purpose);
   if (expected.length !== signature.length) return false;
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);

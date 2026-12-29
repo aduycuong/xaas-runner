@@ -1,5 +1,6 @@
 import { Client } from "@upstash/qstash";
-import { Client as WorkflowClient } from "@upstash/workflow";
+import { connect, databaseUrl } from "./db";
+import { hashCacheKey } from "./logic";
 
 type NotifyEnv = { QSTASH_TOKEN?: string; QSTASH_URL?: string; INGRESS_URL?: string };
 
@@ -53,15 +54,35 @@ export async function publishRunFinished(env: NotifyEnv, runId: string): Promise
   }
 }
 
+type WakeEnv = { HYPERDRIVE?: { connectionString: string }; DATABASE_URL?: string; RUN_ENGINE: Pick<Workflow, "get"> };
+
+/** The event node runs waiting on a cache key wait for (`waitForEvent`); at most 100 letters, digits, `-` and `_`. */
+export async function cacheEventId(of: { workspaceId: string; nodeKey: string; version: string; env: string; cacheKey: string }): Promise<string> {
+  return `cache-${await hashCacheKey(`${of.workspaceId}|${of.nodeKey}|${of.version}|${of.env}|${of.cacheKey}`)}`;
+}
+
 /**
  * Wakes the node runs waiting on a cache key (`waitForEvent` on `eventId`): the node run that held the claim stored its
- * output. Best effort: a waiting node run also looks again on its own (CACHE_WAIT_MAX_MS).
+ * output. One event for each: an event wakes one wait, also when several items of a run wait for the same key. Best
+ * effort: a waiting node run also looks again on its own (CACHE_WAIT_MAX_MS).
  */
-export async function notifyCacheWaiters(env: NotifyEnv, eventId: string): Promise<void> {
-  if (!env.QSTASH_TOKEN) return;
+export async function notifyCacheWaiters(env: WakeEnv, eventId: string): Promise<void> {
+  const sql = connect(databaseUrl(env));
   try {
-    await new WorkflowClient({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined }).notify({ eventId });
+    const waiting = await sql`
+      select r.id as run_id, r.workspace_id, r.env, n.key, nv.version, nr.cache_key
+      from runs r join node_runs nr on nr.run_id = r.id join attempts a on a.node_run_id = nr.id
+        join node_versions nv on nv.id = nr.node_version_id join nodes n on n.id = nv.node_id
+      where r.status = 'running' and nr.status = 'running' and nr.cache_key is not null
+        and a.attempt = 1 and a.waiting_since is not null and a.finished_at is null`;
+    for (const row of waiting) {
+      if ((await cacheEventId({ workspaceId: row.workspace_id, nodeKey: row.key, version: row.version, env: row.env, cacheKey: row.cache_key })) !== eventId) continue;
+      // A run of a call (`/run/call`) has no instance: it asks again by itself.
+      await env.RUN_ENGINE.get(String(row.run_id)).then((instance) => instance.sendEvent({ type: eventId, payload: {} })).catch(() => undefined);
+    }
   } catch (error) {
     console.warn("[notify] could not wake the node runs waiting on a cache key", error instanceof Error ? error.message : error);
+  } finally {
+    await sql.end();
   }
 }
