@@ -60,6 +60,7 @@ import {
   type NodeVerdict,
 } from "./logic";
 import { RESOURCE_TOKEN_GRACE_MS, resourceToken } from "./resource-token";
+import { roundTooLarge } from "./round-size";
 import { chargeNodeRunFee, insertNodeRunFee, insertUsage, loadRates, nodeRunFee, priceUsage, settleCredits, type UsagePlace } from "./usage";
 import type { CreditRedis } from "./credit-store";
 
@@ -157,8 +158,8 @@ export type At = { loopId: string; iteration: number } | null;
 /** Result of the `loop:<id>` step: the Loop started its first round, or how it ended the run. */
 export type LoopStart = { kind: "rounds" } | { kind: "ended"; result: StepResult };
 
-/** Result of the `until:<id>#<i>` step: whether the round was met, and whether another round follows. */
-export type RoundCheck = { met: boolean; next: boolean };
+/** Result of the `until:<id>#<i>` step: whether the round was met, and whether another round follows. `failed`: its record was too large to keep, which ended the run. */
+export type RoundCheck = { met: boolean; next: boolean; failed?: StoredError };
 
 /** Result of the `each:<id>` step: how many items the loop runs, or how the For each ended the run. */
 export type ForEachStart = { kind: "items"; count: number } | { kind: "ended"; result: StepResult };
@@ -651,7 +652,7 @@ export async function startLoop(sql: Sql, runId: string, nodeId: string, skips: 
  * The `until:<until>#<i>` step, once round `i + 1` is done: the Until checks it with the scope of the round and records
  * `{ round, met, result, reason }` (its node run of the round). A node of the round that failed (the Loop goes on:
  * `onRoundError: next`) makes the round not met, with the error as the reason. When another round follows, also records
- * the Loop's node run of that round.
+ * the Loop's node run of that round. A record too large to keep fails the run, whatever `onRoundError` says.
  */
 export async function checkRound(sql: Sql, runId: string, loopId: string, iteration: number): Promise<RoundCheck> {
   const read = await readRun(sql, runId);
@@ -666,6 +667,7 @@ export async function checkRound(sql: Sql, runId: string, loopId: string, iterat
   // The step ran again after its work was done.
   const kept = nodeRuns.find((row) => row.node_id === until.id && row.iteration === iteration);
   if (kept) {
+    if (kept.status === "failed" && kept.error) return { met: false, next: false, failed: kept.error };
     const met = (kept.output as RoundRecord | null)?.met === true;
     return { met, next: !met && iteration + 1 < max };
   }
@@ -675,12 +677,19 @@ export async function checkRound(sql: Sql, runId: string, loopId: string, iterat
   const record: RoundRecord = failed
     ? { round: iteration + 1, met: false, result: null, reason: `"${failed.node_id}" failed: ${failed.error?.message ?? "the node failed."}` }
     : await evaluateUntil(until, iteration + 1, buildScope(run, runId, nodeRuns, {}, { loopId, iteration }).scope);
+  const tooLarge = roundTooLarge(until.id, record);
+  if (tooLarge) {
+    const output: RoundRecord = { round: record.round, met: false, result: null, reason: tooLarge.message };
+    await sql.transaction(writeNodeRuns(sql, runId, [{ id: until.id, type: "until", label: until.data.label ?? null, status: "failed", output, error: tooLarge, iteration }]));
+    await failRunAt(sql, runId, null, tooLarge);
+    return { met: false, next: false, failed: tooLarge };
+  }
   const history = [...historyOf(nodeRuns, until.id).filter((r) => r.round < record.round), record];
   const next = !record.met && iteration + 1 < max;
   const reason = typeof record.reason === "string" ? record.reason : JSON.stringify(record.reason);
   await sql.transaction([
     ...writeNodeRuns(sql, runId, [
-      { id: until.id, type: "until", label: until.data.label ?? null, status: "succeeded", output: capped(record), iteration },
+      { id: until.id, type: "until", label: until.data.label ?? null, status: "succeeded", output: record, iteration },
       ...(next ? [{ id: loopId, type: "loop", label: loop.data.label ?? null, status: "succeeded" as const, output: roundOutput(iteration + 2, history), iteration: iteration + 1 }] : []),
     ]),
     sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, ${record.met ? "info" : "warn"}, ${

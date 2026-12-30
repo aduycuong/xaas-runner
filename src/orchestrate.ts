@@ -194,6 +194,7 @@ async function runLoop(deps: Deps, plan: RunPlanOk, id: string, skips: string[])
     const result = await runItem(deps, plan, inner, id, iteration);
     if (result.finished || result.failed) return { ends: [], finished: true, failed: result.failed };
     const check = await deps.step(`until:${until}#${iteration}`, () => deps.checkRound(id, iteration));
+    if (check.failed) return { ends: [], finished: true, failed: check.failed };
     if (!check.next) break;
   }
   return deps.step(`loop-end:${id}`, () => deps.endLoop(id));
