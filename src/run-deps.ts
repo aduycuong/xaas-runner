@@ -182,7 +182,11 @@ export function runDeps(env: Bindings, { sql, rt, runId, plan, callNode, waitUnt
       if (started.kind === "ended") ended(started.result.ends);
       return started;
     },
-    checkRound: (loopId, iteration) => checkRound(sql, runId, loopId, iteration),
+    checkRound: async (loopId, iteration) => {
+      const check = await checkRound(sql, runId, loopId, iteration);
+      if (check.failed) endRun("failed");
+      return check;
+    },
     endLoop: async (nodeId) => {
       const result = await endLoop(sql, runId, nodeId);
       ended(result.ends);

@@ -23,7 +23,7 @@ function planOf(raw: unknown): Extract<RunPlan, { ok: true }> {
  * Fake steps: records their names, and lets a test decide which actions fail. Inside a For each loop an action is named
  * `<id>#<item>`; `failItems` fail only that item (the loop goes on), `fail` fails the run.
  */
-function harness(options: { fail?: string[]; failItems?: string[]; items?: number; metAt?: number; maxRounds?: number } = {}) {
+function harness(options: { fail?: string[]; failItems?: string[]; items?: number; metAt?: number; maxRounds?: number; tooLargeAt?: number } = {}) {
   const log: string[] = [];
   const finished: { status: string; skips: string[] }[] = [];
   const itemSkips: string[] = [];
@@ -56,6 +56,7 @@ function harness(options: { fail?: string[]; failItems?: string[]; items?: numbe
       return { kind: "rounds" };
     },
     async checkRound(_loopId, iteration) {
+      if (iteration === options.tooLargeAt) return { met: false, next: false, failed: { code: "ROUND_TOO_LARGE", message: "too large" } };
       const met = iteration === options.metAt && !options.failItems?.some((key) => key.endsWith(`#${iteration}`));
       return { met, next: !met && iteration + 1 < (options.maxRounds ?? 3) };
     },
@@ -344,6 +345,15 @@ test("loop until: a failed node with onRoundError stop ends the run in that roun
   await orchestrate(posting("stop"), h.deps);
   assert.deepEqual(h.log, ["loop:loop", "node:write#0", "node:review#0", "until:until#0", "node:write#1"]);
   assert.deepEqual(h.finished, []);
+});
+
+test("loop until: a round too large to keep ends the run, also with onRoundError next", async () => {
+  for (const onRoundError of ["stop", "next"] as const) {
+    const h = harness({ tooLargeAt: 1 });
+    await orchestrate(posting(onRoundError), h.deps);
+    assert.deepEqual(h.log.slice(-3), ["node:write#1", "node:review#1", "until:until#1"], "no loop-end, no node after the Loop");
+    assert.deepEqual(h.finished, []);
+  }
 });
 
 test("loop until: a failed node with onRoundError next skips the rest of the round and the next round runs", async () => {
