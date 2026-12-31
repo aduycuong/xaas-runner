@@ -45,7 +45,7 @@ import {
   type StoredError,
 } from "./graph";
 import { cacheEventId } from "./notify";
-import { CACHE_KEY_TIMEOUT_MS, CACHE_WAIT_MAX_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
+import { ASYNC_CALL_TIMEOUT_MS, CACHE_KEY_TIMEOUT_MS, CACHE_WAIT_MAX_MS, clampToRange, MAX_ATTEMPTS, MAX_CACHE_KEY_CHARS, MAX_CACHE_TTL_S, MAX_WAIT_MS, POLL_ERRORS_IN_A_ROW, TIMEOUT_MS } from "./limits";
 import {
   cacheWindow,
   hashCacheKey,
@@ -293,7 +293,7 @@ export async function loadRun(sql: Sql, runId: string): Promise<RunPlan> {
         async: {
           completion: config.completion,
           maxAttempts: attempts,
-          timeoutMs: clampToRange(node.data.settings.timeout ?? version.timeout_ms, TIMEOUT_MS),
+          timeoutMs: clampToRange(node.data.settings.timeout ?? version.timeout_ms, ASYNC_CALL_TIMEOUT_MS),
           maxWaitMs: clampToRange(node.data.settings.maxWait ?? config.maxWaitMs, MAX_WAIT_MS),
           backoff: version.retry_backoff,
           baseDelayMs: version.retry_base_delay_ms,
