@@ -61,6 +61,10 @@ export function connect(url: string): Sql {
 
   sql.transaction = async (queries) => {
     const client = await open().connect();
+    // The pool only listens to idle clients: without this, a connection lost in here is an unhandled 'error' event. The
+    // query that was running fails with it.
+    const ignore = () => undefined;
+    client.on("error", ignore);
     try {
       await client.query("begin");
       const results: Row[][] = [];
@@ -71,6 +75,7 @@ export function connect(url: string): Sql {
       await client.query("rollback").catch(() => undefined);
       throw error;
     } finally {
+      client.off("error", ignore);
       client.release();
     }
   };

@@ -9,6 +9,7 @@
 import { callbackUrl } from "./callback-url";
 import { folderVariableNames, resolveFolderVariables } from "./folder-variable";
 import type { Query, Sql } from "./db";
+import { steady } from "./steady";
 import {
   emptyState,
   gatherOutput,
@@ -695,7 +696,7 @@ export async function startLoop(sql: Sql, runId: string, nodeId: string, skips: 
         values (${uuidv7()}, ${runId}, ${nodeId}, null, 'loop', ${label}, 'running')
         on conflict (run_id, node_id, iteration) do nothing`,
     ...writeNodeRuns(sql, runId, [{ id: nodeId, type: "loop", label, status: "succeeded", output: roundOutput(1, []), iteration: 0 }]),
-    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Loop "${label ?? nodeId}": round 1 of ${loop.data.maxRounds} at most`})`,
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Loop "${label ?? nodeId}": round 1 of ${loop.data.maxRounds} at most`}) on conflict (id) do nothing`,
   ]);
   return { kind: "rounds" };
 }
@@ -750,7 +751,7 @@ export async function checkRound(sql: Sql, runId: string, loopId: string, iterat
     ]),
     sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, ${record.met ? "info" : "warn"}, ${
       record.met ? `Loop "${label}": round ${record.round} met` : `Loop "${label}": round ${record.round} not met: ${reason}${next ? ". Next round." : `. No round left of ${max}.`}`
-    })`,
+    }) on conflict (id) do nothing`,
   ]);
   return { met: record.met, next };
 }
@@ -827,7 +828,7 @@ export async function startForEach(sql: Sql, runId: string, nodeId: string, skip
     sql`insert into node_runs (id, run_id, node_id, iteration, node_type, label, status, input, output)
         values (${uuidv7()}, ${runId}, ${nodeId}, null, 'for_each', ${label}, 'running', ${json({ items })}::jsonb, ${json({ count: items.length })}::jsonb)
         on conflict (run_id, node_id, iteration) do update set input = excluded.input, output = excluded.output`,
-    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`For each "${label ?? nodeId}": ${items.length} item(s)`})`,
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`For each "${label ?? nodeId}": ${items.length} item(s)`}) on conflict (id) do nothing`,
   ]);
   return { kind: "items", count: items.length };
 }
@@ -883,7 +884,7 @@ async function failRunAt(sql: Sql, runId: string, nodeRunId: string | null, erro
     ...(nodeRunId ? [sql`update node_runs set status = 'failed', error = ${stored}::jsonb, finished_at = now() where id = ${nodeRunId}`] : []),
     sql`update node_runs set status = 'cancelled', finished_at = now() where run_id = ${runId} and status = 'running' and id is distinct from ${nodeRunId}::uuid`,
     sql`update runs set status = 'failed', error = ${stored}::jsonb, output = 'null'::jsonb, finished_at = now() where id = ${runId} and status in ('queued', 'running')`,
-    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'error', ${error.message})`,
+    sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'error', ${error.message}) on conflict (id) do nothing`,
   ];
   await sql.transaction(queries);
 }
@@ -1023,7 +1024,7 @@ async function settleVerdict(
             response = coalesce(${response}::jsonb, response), finished_at = now()
           where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
       succeedNodeRun(sql, scope, nodeRunId, status, verdict.output, attempt),
-      sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'info', ${attempt > 1 ? `Succeeded on attempt ${attempt}` : "Succeeded"})`,
+      sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'info', ${attempt > 1 ? `Succeeded on attempt ${attempt}` : "Succeeded"}) on conflict (id) do nothing`,
     ]);
     // The output went into the cache: wake the node runs waiting for it.
     const cached = written[skipRows.length + 1]?.[0]?.key;
@@ -1035,7 +1036,7 @@ async function settleVerdict(
     update attempts set status = 'failed', http_status = coalesce(${verdict.httpStatus}::int, http_status), error = ${error}::jsonb,
       request = coalesce(${request}::jsonb, request), response = coalesce(${response}::jsonb, response), finished_at = now()
     where node_run_id = ${nodeRunId} and attempt = ${attempt}`;
-  const log = sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'warn', ${`Attempt ${attempt} failed: ${verdict.error.message}`})`;
+  const log = sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'warn', ${`Attempt ${attempt} failed: ${verdict.error.message}`}) on conflict (id) do nothing`;
   if (verdict.retryable && attempt < maxAttempts) {
     await sql.transaction([...skipRows, attemptRow, log]);
     return async () => ({ kind: "retry" });
@@ -1155,7 +1156,7 @@ async function askCacheKey(
   const answer = readCacheKey(outcome, MAX_CACHE_KEY_CHARS);
   if (answer.kind !== "key") {
     const message = answer.kind === "none" ? "The node gave no cache key for this input: it runs." : `No cache key, ${answer.message}: the node runs.`;
-    await sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, ${answer.kind === "none" ? "info" : "warn"}, ${message})`;
+    await sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, ${answer.kind === "none" ? "info" : "warn"}, ${message}) on conflict (id) do nothing`;
     return null;
   }
   const key = await hashCacheKey(answer.key);
@@ -1227,7 +1228,7 @@ async function startCacheWait(sql: Sql, scope: ActionScope, nodeRunId: string, a
     ...scope.skipRows,
     sql`update attempts set waiting_since = coalesce(waiting_since, now()), request = ${request}::jsonb where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
     sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, 'info',
-          ${`Waiting for ${owner}, which computes the same output (same cache key): this node runs only if that one ends without an output.`})`,
+          ${`Waiting for ${owner}, which computes the same output (same cache key): this node runs only if that one ends without an output.`}) on conflict (id) do nothing`,
   ]);
 }
 
@@ -1236,7 +1237,7 @@ async function stopCacheWait(sql: Sql, scope: ActionScope, nodeRunId: string, at
   await sql.transaction([
     sql`update attempts set waiting_since = null where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
     sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${scope.runId}, ${nodeRunId}, 'info',
-          'The run computing the same output ended without one, or stopped answering: this node runs.')`,
+          'The run computing the same output ended without one, or stopped answering: this node runs.') on conflict (id) do nothing`,
   ]);
 }
 
@@ -1258,7 +1259,7 @@ async function settleCacheHit(sql: Sql, scope: ActionScope, nodeRunId: string, a
           response = ${json({ cache: "hit", key: hit.key, stored_at: hit.storedAt })}::jsonb, finished_at = now()
         where node_run_id = ${nodeRunId} and attempt = ${attempt}`,
     sql`update node_runs set status = 'succeeded', output = ${json(hit.output)}::jsonb, cache_hit = true, attempt_count = ${attempt}, finished_at = now() where id = ${nodeRunId}`,
-    sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'info', ${`Used the cached output stored at ${hit.storedAt}: the node was not run.`})`,
+    sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${nodeRunId}, 'info', ${`Used the cached output stored at ${hit.storedAt}: the node was not run.`}) on conflict (id) do nothing`,
   ]);
   const end: NodeEnd = { id: node.id, status: "succeeded" };
   return { end, nodeOutput: hit.output };
@@ -1319,7 +1320,7 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
       sql`insert into node_runs (id, run_id, node_id, iteration, node_type, label, status, input, output, attempt_count, finished_at)
           values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, 'succeeded', ${json(input)}::jsonb, ${json(pinned)}::jsonb, 0, now())
           on conflict (run_id, node_id, iteration) do update set status = 'succeeded', output = excluded.output, finished_at = now()`,
-      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Node "${label}" is pinned: its pinned output was used, the node was not called.`})`,
+      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'info', ${`Node "${label}" is pinned: its pinned output was used, the node was not called.`}) on conflict (id) do nothing`,
     ]);
     return { kind: "end", end: { id: nodeId, status: "succeeded" }, nodeOutput: pinned };
   }
@@ -1381,10 +1382,14 @@ function envelopeFor(scope: ActionScope, version: VersionRow, input: Record<stri
  * Runs one sync action node; the body of the `node:<id>` step. A failed attempt that may be tried again
  * throws, so the engine retries the step. A final failure ends the run and is returned, not thrown.
  *
+ * A lost database connection does not end the step, which would call the node again: queries are run again on a new one
+ * (`steady`, also in the steps of async nodes). So every write here must be safe to run twice.
+ *
  * Attempt 1 of a cached node may find its key claimed by another node run: it then returns `cacheWait`, and the function
  * body runs this again (`cache:<id>:<k>`) after a wait. That call goes on with the same attempt 1: no new attempt.
  */
-export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<ActionStep> {
+export async function executeAction(handle: Sql, env: ActionEnv, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<ActionStep> {
+  const sql = steady(handle);
   const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return begun.ended;
   const { scope } = begun;
@@ -1415,15 +1420,18 @@ export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nod
     if (looked.kind === "wait") return { cacheWait: { eventId: looked.eventId, waitMs: looked.waitMs } };
     await stopCacheWait(sql, scope, nodeRunId, attempt);
   } else {
+    // Run again after its answer was lost, it finds the attempt it opened and counts no second one.
+    const attemptId = uuidv7();
     const [nodeRun] = await sql`
       with nr as (
         insert into node_runs (id, run_id, node_id, iteration, node_type, label, node_version_id, attempt_count, input)
         values (${uuidv7()}, ${runId}, ${nodeId}, ${iteration}::int, 'action', ${label}, ${version.id}, 1, ${json(input)}::jsonb)
-        on conflict (run_id, node_id, iteration) do update set attempt_count = node_runs.attempt_count + 1
+        on conflict (run_id, node_id, iteration) do update
+          set attempt_count = node_runs.attempt_count + case when exists (select 1 from attempts where id = ${attemptId}::uuid) then 0 else 1 end
         returning id, attempt_count
       ), at as (
         insert into attempts (id, node_run_id, attempt)
-        select ${uuidv7()}::uuid, nr.id, nr.attempt_count from nr where nr.attempt_count <= ${maxAttempts}::int
+        select ${attemptId}::uuid, nr.id, nr.attempt_count from nr where nr.attempt_count <= ${maxAttempts}::int
         on conflict (node_run_id, attempt) do nothing
       )
       select id, attempt_count from nr`;
@@ -1546,7 +1554,8 @@ async function callAgain(callNode: CallNode, scope: ActionScope, version: Versio
  * find its key claimed by another node run: it answers `cache-wait`, and the function body runs this again
  * (`cache:<id>:1:<k>`) after a wait, with the same attempt.
  */
-export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, nodeId: string, attempt: number, plan: AsyncPlan, callNode: CallNode, options: ActionOptions): Promise<AsyncStep> {
+export async function startAsyncAttempt(handle: Sql, env: AsyncEnv, runId: string, nodeId: string, attempt: number, plan: AsyncPlan, callNode: CallNode, options: ActionOptions): Promise<AsyncStep> {
+  const sql = steady(handle);
   const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
@@ -1637,7 +1646,7 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
       ...scope.skipRows,
       sql`update attempts set http_status = 202, request = ${stored.request}::jsonb, response = ${stored.response}::jsonb, accepted_at = now(), job_id = ${jobId}, status_url = ${statusUrl}
           where id = ${row.id}`,
-      sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${row.node_run_id}, 'info', ${`Attempt ${attempt} accepted (202), ${waiting}`})`,
+      sql`insert into run_logs (id, run_id, node_run_id, level, message) values (${uuidv7()}, ${runId}, ${row.node_run_id}, 'info', ${`Attempt ${attempt} accepted (202), ${waiting}`}) on conflict (id) do nothing`,
     ]);
     return { kind: "accepted", nodeRunId: row.node_run_id };
   }
@@ -1650,7 +1659,7 @@ export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, 
  * `POST /callback` when it reads its own callbacks), or the timeout, and ends the attempt.
  */
 export async function completeAsyncAttempt(
-  sql: Sql,
+  handle: Sql,
   env: AsyncEnv,
   runId: string,
   nodeId: string,
@@ -1660,6 +1669,7 @@ export async function completeAsyncAttempt(
   timedOut: boolean,
   options: ActionOptions,
 ): Promise<AsyncStep> {
+  const sql = steady(handle);
   const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
@@ -1697,7 +1707,7 @@ export async function completeAsyncAttempt(
 
 /** One poll of a polling node (`check:<id>:<attempt>:<poll>`): asks its status route and ends the attempt once the job is done. */
 export async function pollAsyncAttempt(
-  sql: Sql,
+  handle: Sql,
   env: AsyncEnv,
   runId: string,
   nodeId: string,
@@ -1708,6 +1718,7 @@ export async function pollAsyncAttempt(
   callNode: CallNode,
   options: ActionOptions,
 ): Promise<AsyncStep> {
+  const sql = steady(handle);
   const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
@@ -1763,14 +1774,14 @@ async function finishAfterFailure(sql: Sql, scope: ActionScope, error: StoredErr
   if (container?.type === "loop" && container.data.onRoundError === "next") {
     await sql.transaction([
       ...writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "failed", error, iteration }]),
-      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Round ${(iteration ?? 0) + 1} failed at "${label}": ${error.message}. The round is not met.`})`,
+      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Round ${(iteration ?? 0) + 1} failed at "${label}": ${error.message}. The round is not met.`}) on conflict (id) do nothing`,
     ]);
     return { ends: [{ id: node.id, status: "failed" }], finished: false };
   }
   if (container?.type === "for_each" && container.data.onItemError === "continue") {
     await sql.transaction([
       ...writeNodeRuns(sql, runId, [{ id: node.id, type: "action", label, status: "failed", error, iteration }]),
-      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Item ${iteration} failed at "${label}": ${error.message}. The other items go on.`})`,
+      sql`insert into run_logs (id, run_id, level, message) values (${uuidv7()}, ${runId}, 'warn', ${`Item ${iteration} failed at "${label}": ${error.message}. The other items go on.`}) on conflict (id) do nothing`,
     ]);
     return { ends: [{ id: node.id, status: "failed" }], finished: false };
   }
