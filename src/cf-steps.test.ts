@@ -26,8 +26,8 @@ const delays = (options: unknown, attempts: number[]) => attempts.map((attempt) 
 test("a step gives its result and is tried again as often, and after as long, as its node says", async () => {
   const { step, asked } = fakeStep();
   const steps = engineSteps(step);
-  assert.equal(await steps.step("node:a", async () => 7, { retries: 4, retryDelay: "", backoff: "exponential", baseDelayMs: 2_000 }), 7);
-  await steps.step("node:b", async () => 7, { retries: 0, retryDelay: "", backoff: "none", baseDelayMs: 500 });
+  assert.equal(await steps.step("node:a", async () => 7, { retries: 4, backoff: "exponential", baseDelayMs: 2_000 }), 7);
+  await steps.step("node:b", async () => 7, { retries: 0, backoff: "none", baseDelayMs: 500 });
   await steps.step("load", async () => 7);
   assert.deepEqual(asked.map((one) => (one.options as { retries: { limit: number } }).retries.limit), [4, 0, 3]);
   assert.deepEqual(delays(asked[0]!.options, [1, 2, 3]), [2_000, 4_000, 8_000]);

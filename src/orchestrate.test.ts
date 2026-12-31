@@ -15,7 +15,7 @@ const edge = (source: string, target: string, sourceHandle = "out") => ({ source
 function planOf(raw: unknown): Extract<RunPlan, { ok: true }> {
   const { graph, issues } = validateGraph(raw);
   assert.deepEqual(issues, []);
-  const nodes = Object.fromEntries((graph as Graph).nodes.map((n) => [n.id, { retries: 2, retryDelay: "1000", backoff: "none", baseDelayMs: 1_000 }]));
+  const nodes = Object.fromEntries((graph as Graph).nodes.map((n) => [n.id, { retries: 2, backoff: "none", baseDelayMs: 1_000 }]));
   return { ok: true, graph: graph as Graph, nodes, info: { workspaceId: "w", workflowId: "f", no: 1, test: false } };
 }
 

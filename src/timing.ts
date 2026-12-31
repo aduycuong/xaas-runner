@@ -1,5 +1,5 @@
-// Where the time of one runner request goes. Upstash calls the runner once per step; this logs one JSON
-// line per request (`wrangler tail` or Workers Logs), so the gap between two steps can be split into:
+// Where the time of one runner request goes. A step of a run and `/run/call` each log one JSON
+// line (`wrangler tail` or Workers Logs), so the gap between two steps can be split into:
 //   toFunction  request arrived → the workflow function starts (SDK: signature, body, history)
 //   steps       each step that ran in this request (replayed steps do not run), with its database and node time
 //   afterSteps  last step ended → response sent (SDK: hands the step result to QStash)

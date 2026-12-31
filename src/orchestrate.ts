@@ -1,5 +1,5 @@
-// The function body of a run, with the Upstash and database parts passed in so it can be tested
-// without either. Upstash runs this body again from the top for every step, so everything here
+// The function body of a run, with the engine and database parts passed in so it can be tested
+// without either. An instance that waited runs this body again from the top, so everything here
 // must give the same answer each time: no clock, no database, only what the steps returned.
 
 import { itemStartState, loopGraph, outerGraph, planNext, roundGraph, startState, untilOf, type Graph, type NodeStatus, type RunState, type StoredError } from "./graph";
@@ -25,7 +25,7 @@ import { nextPollWait } from "./limits";
 export type StepOptions = { wire: WireState; solo: boolean; skips: string[]; at?: At };
 
 export type Deps = {
-  /** `context.run` of Upstash: runs `fn` once and remembers its result under `name`. */
+  /** `step.do` of Cloudflare Workflows: runs `fn` once and remembers its result under `name`. */
   step<T>(name: string, fn: () => Promise<T>, settings?: PlanNode): Promise<T>;
   /** A sync node: its result, or `cacheWait` while attempt 1 waits for another node run with the same cache key. */
   executeAction(nodeId: string, options: StepOptions): Promise<ActionStep>;
@@ -41,9 +41,9 @@ export type Deps = {
   /** `loop-end:<id>`: ends a Loop once its last round is checked. */
   endLoop(nodeId: string): Promise<StepResult>;
   finish(status: "succeeded" | "failed", skips: string[], error?: StoredError): Promise<void>;
-  /** `context.sleep` of Upstash: no Worker runs while it waits. */
+  /** `step.sleep` of Cloudflare Workflows: no Worker runs while it waits. */
   sleep(name: string, ms: number): Promise<void>;
-  /** `context.waitForEvent` of Upstash: resolves when the event comes (`timeout: false`) or after `timeoutMs`. */
+  /** `step.waitForEvent` of Cloudflare Workflows: resolves when the event comes (`timeout: false`) or after `timeoutMs`. */
   waitForEvent(name: string, eventId: string, timeoutMs: number): Promise<{ timeout: boolean }>;
   /** Steps of an async node (engine.ts): send the job, read the callback, poll the job. */
   startAsync(nodeId: string, attempt: number, plan: AsyncPlan, options: StepOptions): Promise<AsyncStep>;
@@ -159,8 +159,8 @@ async function runItem(deps: Deps, plan: RunPlanOk, inner: Graph, loopId: string
 }
 
 /**
- * A For each: `each:<id>` resolves its items, then the items run `concurrency` at a time, batch after batch (so Upstash
- * replays the same steps), and `each-end:<id>` ends it.
+ * A For each: `each:<id>` resolves its items, then the items run `concurrency` at a time, batch after batch (so a replay
+ * asks for the same steps), and `each-end:<id>` ends it.
  */
 async function runForEach(deps: Deps, plan: RunPlanOk, id: string, skips: string[]): Promise<StepResult> {
   const node = plan.graph.nodes.find((candidate) => candidate.id === id);

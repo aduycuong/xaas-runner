@@ -1,4 +1,4 @@
-// The body of each Upstash step. All database access of the runner is here, as plain SQL:
+// The body of each step of a run. All database access of the runner is here, as plain SQL:
 // the tables are owned and migrated by the xaas-workflows app.
 //
 // A run is: `load`, then waves. A wave is every node that is ready at once; the nodes of a wave
@@ -53,7 +53,6 @@ import {
   judgeNodeOutcome,
   judgePollOutcome,
   readCacheKey,
-  retryDelay,
   retryDelayMs,
   uuidv7,
   type NodeOutcome,
@@ -79,18 +78,17 @@ export type AsyncPlan = {
   poll?: { intervalMs: number; maxIntervalMs: number; maxPolls: number };
 };
 
-/** Upstash settings of the step that runs one action node; `async` for an async node. */
-/** `retryDelay` is the wait before a retry for Upstash (`/run/v4`); `backoff` and `baseDelayMs` the same for Cloudflare Workflows. */
-export type PlanNode = { retries: number; retryDelay: string; backoff: string; baseDelayMs: number; async?: AsyncPlan };
+/** Settings of the step that runs one action node: its retries and the wait before each (`retryDelayMs`); `async` for an async node. */
+export type PlanNode = { retries: number; backoff: string; baseDelayMs: number; async?: AsyncPlan };
 
-/** Upstash settings of every step of an async node: its attempts are counted by the runner, these only cover failures around the call. */
-export const ASYNC_STEP: PlanNode = { retries: 2, retryDelay: "2000 * (1 + retried)", backoff: "linear", baseDelayMs: 2_000 };
+/** Settings of every step of an async node: its attempts are counted by the runner, these only cover failures around the call. */
+export const ASYNC_STEP: PlanNode = { retries: 2, backoff: "linear", baseDelayMs: 2_000 };
 
 /** A callback URL stays valid this long after the attempt's max wait, for a callback that arrives at the last moment. */
 const CALLBACK_URL_GRACE_S = 3600;
 
 /**
- * Result of the `load` step. Upstash sends it back on every later request of the run, so it holds
+ * Result of the `load` step. The engine keeps it for the whole run, so it holds
  * only what the code between steps needs.
  */
 export type RunPlan =
@@ -118,7 +116,7 @@ export type NodeCall = {
 };
 export type CallNode = (call: NodeCall) => Promise<NodeOutcome>;
 
-/** A node attempt failed and may be tried again, after `delayMs`. Thrown so that the step runs again (by Upstash, or `call.ts`). */
+/** A node attempt failed and may be tried again, after `delayMs`. Thrown so that the step runs again (by the engine, or `call.ts`). */
 export class NodeAttemptError extends Error {
   readonly delayMs: number;
   constructor(message: string, delayMs = 0) {
@@ -127,9 +125,9 @@ export class NodeAttemptError extends Error {
   }
 }
 
-/** Upstash retries on top of a node's own attempts, for failures around the call (database, network). */
+/** Retries of the step on top of a node's own attempts, for failures around the call (database, network). */
 const INFRA_RETRIES = 2;
-const BUILT_IN_STEP: PlanNode = { retries: 3, retryDelay: "1000 * (1 + retried)", backoff: "linear", baseDelayMs: 1_000 };
+const BUILT_IN_STEP: PlanNode = { retries: 3, backoff: "linear", baseDelayMs: 1_000 };
 /** Largest response kept in `attempts.response`; a bigger one is replaced by a note. */
 const MAX_STORED_BYTES = 64 * 1024;
 
@@ -241,7 +239,7 @@ export function graphOfRun(definition: unknown, test: TestSpec): { graph: Graph 
 // load
 // ---------------------------------------------------------------------------
 
-/** First step of a run: marks it running and returns the graph and the Upstash settings of each action. */
+/** First step of a run: marks it running and returns the graph and the step settings of each action. */
 export async function loadRun(sql: Sql, runId: string): Promise<RunPlan> {
   const [run] = await sql`
     with started as (
@@ -305,7 +303,7 @@ export async function loadRun(sql: Sql, runId: string): Promise<RunPlan> {
       };
       continue;
     }
-    nodes[node.id] = { retries: Math.max(0, attempts - 1) + INFRA_RETRIES, retryDelay: retryDelay(version.retry_backoff, version.retry_base_delay_ms), backoff: version.retry_backoff, baseDelayMs: version.retry_base_delay_ms };
+    nodes[node.id] = { retries: Math.max(0, attempts - 1) + INFRA_RETRIES, backoff: version.retry_backoff, baseDelayMs: version.retry_base_delay_ms };
   }
   return { ok: true, graph, nodes, info: { workspaceId: run.workspace_id, workflowId: run.workflow_id, no: Number(run.no), test: run.test != null, reportsNodes: Boolean(run.reports_nodes) } };
 }
@@ -1301,7 +1299,7 @@ async function prepareCall(sql: Sql, scope: ActionScope): Promise<Prepared> {
   const nodeId = node.id;
   const existing = ownRow(scope);
   if (existing && (existing.status === "succeeded" || existing.status === "warning")) {
-    // The step ran again after its work was done but before Upstash stored the result.
+    // The step ran again after its work was done but before the engine stored the result.
     return { kind: "end", end: { id: nodeId, status: existing.status as NodeStatus }, nodeOutput: existing.output };
   }
   if (existing?.status === "failed") return { kind: "failure", failure: existing.error ?? { code: "NODE_FAILED", message: "The node run failed." } };
@@ -1381,7 +1379,7 @@ function envelopeFor(scope: ActionScope, version: VersionRow, input: Record<stri
 
 /**
  * Runs one sync action node; the body of the `node:<id>` step. A failed attempt that may be tried again
- * throws, so Upstash retries the step. A final failure ends the run and is returned, not thrown.
+ * throws, so the engine retries the step. A final failure ends the run and is returned, not thrown.
  *
  * Attempt 1 of a cached node may find its key claimed by another node run: it then returns `cacheWait`, and the function
  * body runs this again (`cache:<id>:<k>`) after a wait. That call goes on with the same attempt 1: no new attempt.
@@ -1830,7 +1828,7 @@ export async function readCallResult(sql: Sql, runId: string): Promise<{ status:
   return row ? { status: String(row.status), output: row.status === "succeeded" ? (row.output ?? null) : null, error: (row.error as StoredError | null) ?? null } : null;
 }
 
-/** Ends a run the engine gave up on (Upstash ran out of retries), with any node run still running. */
+/** Ends a run the engine gave up on (a step ran out of retries), with any node run still running. */
 export async function failRun(sql: Sql, runId: string, error: StoredError): Promise<void> {
   await failRunAt(sql, runId, null, error);
 }

@@ -1,4 +1,3 @@
-import { serve } from "@upstash/workflow/hono";
 import { Hono } from "hono";
 import { sendRunEvent, startRun, stopRun, sweepRuns } from "./cf-engine";
 import { callSignatureValid, callSteps, MAX_CALL_MS, raceDeadline } from "./call";
@@ -73,86 +72,6 @@ app.post("/engine/:action", async (c) => {
   else if (action === "event" && typeof type === "string" && type.length > 0 && type.length <= 100) await sendRunEvent(c.env, runId, type);
   else return c.json({ error: "unknown_action" }, 404);
   return c.json({ ok: true });
-});
-
-/**
- * The engine before Cloudflare Workflows (milestone 71). No new run comes here; kept for a while so that rolling back the
- * ingress is enough to go back.
- *
- * Runs one workflow run. Upstash calls this route once per step and the function below runs
- * again from the top each time (see `orchestrate`).
- *
- * Step names and their order are a contract with runs in flight. A change to either needs a
- * new route (`/run/v5`), with this one kept until its runs have ended.
- *
- * v4 runs the workflow graph: `load`, then waves of node steps (parallel inside a wave), `flow:<n>`
- * for if / switch / merge that need a step of their own, and `finish` when no node step ended the run.
- * A sync node is one step `node:<id>`. An async node runs attempts: `node:<id>:<n>`, then `wait:<id>:<n>`
- * + `done:<id>:<n>` (callback) or `poll:<id>:<n>:<k>` + `check:<id>:<n>:<k>` (polling), and
- * `backoff:<id>:<n>` before a retry. (v3 was the same without async nodes.)
- *
- * A cached node whose attempt 1 finds its key claimed by another node run waits for it: `cachewait:<id>:<k>` and
- * `cache:<id>:<k>` (async: `cachewait:<id>:1:<k>`, `cache:<id>:1:<k>`) until the node ends. These steps follow only a
- * step result that did not exist before (`cacheWait`), so runs in flight replay the same steps and this route stays v4.
- *
- * A For each (milestone 23) adds `each:<id>`, the steps of its items with the item in the name (`node:<id>#<i>`,
- * `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) and `each-end:<id>`. A graph without For
- * each runs exactly the steps it ran before, so this route stays v4.
- */
-app.post("/run/v4", async (c, next) => {
-  // The Upstash SDK answers an unsigned call with a 500 and a stack trace; refuse it plainly first.
-  if (!c.req.header("upstash-signature")) return c.json({ error: "missing_signature" }, 401);
-  await next();
-});
-
-app.post("/run/v4", async (c) => {
-  const timing = createTiming();
-  const sql = timing.sql(connect(databaseUrl(c.env)));
-  const callNode = timing.callNode(createCallNode(c.env as unknown as Record<string, unknown>, sql));
-  // Realtime writes happen in the background; they never slow a step or fail it.
-  const rt = createRealtime(c.env, (promise) => c.executionCtx.waitUntil(promise));
-  const waitUntil = (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise);
-
-  const handler = serve<{ runId: string }, Bindings>(
-    async (context) => {
-      timing.functionStarted();
-      const { runId } = context.requestPayload;
-      const plan = await context.run("load", () => timing.step("load", async () => {
-        const loaded = await loadRun(sql, runId);
-        if (loaded.ok) runEvents(rt, { runId, ...loaded.info }).started();
-        return loaded;
-      }));
-      const { deps } = runDeps(c.env, { sql, rt, runId, plan, callNode, waitUntil }, {
-        step: (name, fn, settings) => context.run(name, () => timing.step(name, fn), settings),
-        sleep: (name, ms) => context.sleep(name, Math.max(1, Math.ceil(ms / 1000))),
-        waitForEvent: async (name, eventId, timeoutMs) => {
-          const event = await context.waitForEvent(name, eventId, { timeout: Math.max(1, Math.ceil(timeoutMs / 1000)) });
-          return { timeout: event.timeout };
-        },
-      });
-      await orchestrate(plan, deps);
-    },
-    {
-      // Reached only when Upstash runs out of retries, i.e. for failures around the nodes.
-      failureFunction: async ({ context, failStatus, failResponse }) => {
-        const message = `${failStatus}: ${failResponse}`.slice(0, 500);
-        await failRun(sql, context.requestPayload.runId, { code: "ENGINE_FAILURE", message });
-        await publishRunFinished(c.env, context.requestPayload.runId);
-      },
-    },
-  );
-
-  let status: number | null = null;
-  try {
-    const response = await handler(c);
-    status = response.status;
-    return response;
-  } finally {
-    const cf = c.req.raw.cf as { colo?: string } | undefined;
-    timing.done({ status, colo: cf?.colo ?? null, messageId: c.req.header("upstash-message-id") ?? null, retried: c.req.header("upstash-retried") ?? null });
-    // A Worker cannot reuse a socket across requests: close this step's connections once it is answered.
-    c.executionCtx.waitUntil(sql.end());
-  }
 });
 
 /**

@@ -178,7 +178,7 @@ export async function hashCacheKey(key: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** Milliseconds before attempt `attempt + 1`, after attempt `attempt` failed (the same as the Upstash `retryDelay` of sync nodes). */
+/** Milliseconds before attempt `attempt + 1`, after attempt `attempt` failed. */
 export function retryDelayMs(backoff: string, baseDelayMs: number, attempt: number): number {
   if (backoff === "linear") return baseDelayMs * attempt;
   if (backoff === "exponential") return baseDelayMs * 2 ** (attempt - 1);
@@ -191,13 +191,6 @@ export function retryDelayMs(backoff: string, baseDelayMs: number, attempt: numb
  */
 export function bindingName(scriptName: string): string {
   return scriptName.toUpperCase().replace(/[^A-Z0-9]/g, "_");
-}
-
-/** Upstash `retryDelay` expression in milliseconds; `retried` is the number of retries so far. */
-export function retryDelay(backoff: string, baseDelayMs: number): string {
-  if (backoff === "linear") return `${baseDelayMs} * (1 + retried)`;
-  if (backoff === "exponential") return `${baseDelayMs} * pow(2, retried)`;
-  return String(baseDelayMs);
 }
 
 /** UUIDv7: ids sort by creation time. */
