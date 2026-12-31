@@ -60,6 +60,7 @@ import {
   type NodeVerdict,
 } from "./logic";
 import { RESOURCE_TOKEN_GRACE_MS, resourceToken } from "./resource-token";
+import { builtInNeeds, joinNeeds, needs, outputIdsOf, readsOutput, type Needs } from "./reads";
 import { roundTooLarge } from "./round-size";
 import { chargeNodeRunFee, insertNodeRunFee, insertUsage, loadRates, nodeRunFee, priceUsage, settleCredits, type UsagePlace } from "./usage";
 import type { CreditRedis } from "./credit-store";
@@ -332,7 +333,19 @@ type RunRow = {
    */
   vars: Record<string, unknown>;
 };
-type NodeRunRow = { node_id: string; iteration: number | null; status: string; input: unknown; output: unknown; error: StoredError | null };
+type NodeRunRow = {
+  node_id: string;
+  iteration: number | null;
+  status: string;
+  /** The items of a For each, when the step asked for them. */
+  input: unknown;
+  /** Of a For each: the item of the step's own iteration. */
+  item?: unknown;
+  output: unknown;
+  error: StoredError | null;
+  /** Whether the step asked for `output`; null when it did not. */
+  loaded: boolean;
+};
 type VersionRow = {
   id: string;
   key: string;
@@ -385,22 +398,33 @@ export async function readTestOutputs(sql: Sql, workflowId: string, test: TestSp
   return outputs;
 }
 
-async function readRun(sql: Sql, runId: string, iteration: number | null = null): Promise<{ run: RunRow; nodeRuns: NodeRunRow[] } | null> {
-  const [runs, nodeRuns] = await sql.transaction([
-    sql`select r.workspace_id, r.workflow_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
+/**
+ * Reads the run and its node runs. `needsOf` says from the graph which outputs the step uses: only those are loaded (every
+ * step reads the run again, and outputs may be megabytes). `iteration`: the item or round the step is for. `graph` is null
+ * when the definition is not valid (it was at load time).
+ */
+async function readRun(sql: Sql, runId: string, iteration: number | null, needsOf: (graph: Graph) => Needs): Promise<{ run: RunRow; graph: Graph | null; nodeRuns: NodeRunRow[] } | null> {
+  const [found] = await sql`select r.workspace_id, r.workflow_id, r.input, r.trigger_data, r.no, r.env, r.status, r.test, wv.pins, w.slug as workflow_slug, wv.version as workflow_version, wv.definition
         from runs r join workflows w on w.id = r.workflow_id join workflow_versions wv on wv.id = r.workflow_version_id
-        where r.id = ${runId}`,
-    // `input` of a For each holds its items; other inputs are not needed between steps. A step of one item (round) reads
-    // only the node runs outside loops and its own: reading every item's outputs at every step grows with the square of the loop.
-    sql`select node_id, iteration, status, case when node_type = 'for_each' then input end as input, output, error from node_runs
-        where run_id = ${runId} and (${iteration}::int is null or iteration is null or iteration = ${iteration}::int)`,
-  ]);
-  if (!runs[0]) return null;
-  const run = runs[0] as unknown as Omit<RunRow, "vars">;
+        where r.id = ${runId}`;
+  if (!found) return null;
+  const run = found as unknown as Omit<RunRow, "vars">;
+  const { graph } = graphOfRun(run.definition, run.test);
+  const wanted = graph ? needsOf(graph) : needs();
+  const all = wanted.outputs === "all";
+  const ids = wanted.outputs === "all" ? [] : [...wanted.outputs];
+  // `input` of a For each holds its items: the whole list only when asked for, `item` is the one of this step.
+  const rows = await sql`select node_id, iteration, status, error,
+          case when (${all}::boolean or node_id = any(${ids}::text[])) and (iteration is null or iteration = ${iteration}::int) or node_id = any(${[...wanted.every]}::text[]) then output end as output,
+          case when node_type = 'for_each' and node_id = any(${[...wanted.items]}::text[]) then input end as input,
+          case when node_type = 'for_each' and iteration is null and (${all}::boolean or node_id = any(${ids}::text[])) then input->'items'->${iteration}::int end as item
+        from node_runs
+        where run_id = ${runId} and (${wanted.allRows}::boolean or iteration is null or iteration = ${iteration}::int)`;
+  const nodeRuns = (rows as unknown as NodeRunRow[]).map((row) => ({ ...row, loaded: readsOutput(wanted.outputs, row.node_id) }));
   const names = [...new Set([...variableNames([run.definition, run.test]), ...folderVariableNames(run.definition)])].sort();
   const vars = await readVariables(sql, run.workspace_id, run.env, names);
   const test = run.test?.outputRefs ? { ...run.test, outputs: await readTestOutputs(sql, run.workflow_id, run.test, run.pins) } : run.test;
-  return { run: { ...run, test, vars }, nodeRuns: nodeRuns as unknown as NodeRunRow[] };
+  return { run: { ...run, test, vars }, graph, nodeRuns };
 }
 
 /**
@@ -443,26 +467,56 @@ function historyOf(nodeRuns: NodeRunRow[], untilId: string): RoundRecord[] {
 }
 
 /**
- * Outputs a step reads. Outside loops: every node run outside loops. Inside item `at.iteration`, also the node runs of
- * that item, and the For each reads `{ item, index }`. Inside a round of a Loop, the node runs of that round; the Loop
+ * Makes reading a node whose output this step did not load an error: `reads.ts` missed that an expression uses it. Without
+ * this the expression would go on with nothing there. Conditions take an expression that fails as no value, so `missed`
+ * keeps it for `assertLoaded`.
+ */
+function guardOutput(nodes: Scope["nodes"], id: string, missed: Set<string>) {
+  Object.defineProperty(nodes, id, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      missed.add(id);
+      throw new Error(`The output of node "${id}" was not loaded for this step.`);
+    },
+    set(value) {
+      Object.defineProperty(nodes, id, { configurable: true, enumerable: true, writable: true, value });
+    },
+  });
+}
+
+function assertLoaded(missed: Set<string>) {
+  if (missed.size) throw new Error(`Outputs an expression uses were not loaded for this step: ${[...missed].join(", ")}.`);
+}
+
+/**
+ * Outputs a step reads, of the ones it loaded (`Needs`). Outside loops: node runs outside loops. Inside item
+ * `at.iteration`, also the node runs of that item, and the For each reads `{ item, index }`. Inside a round of a Loop, the node runs of that round; the Loop
  * reads its own node run of the round, `{ round, previous, history }`, written when the round started.
  */
-function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: Record<string, unknown> = {}, at: At = null): { scope: Scope; outputs: Record<string, unknown> } {
+function buildScope(run: RunRow, runId: string, nodeRuns: NodeRunRow[], extra: Record<string, unknown> = {}, at: At = null): { scope: Scope; outputs: Record<string, unknown>; missed: Set<string> } {
   const outputs: Record<string, unknown> = {};
-  for (const row of nodeRuns) if (row.iteration === null && ended(row)) outputs[row.node_id] = row.output;
+  const reached = nodeRuns.filter((row) => ended(row) && (row.iteration === null || (at && row.iteration === at.iteration)));
+  for (const row of reached) if (row.loaded && row.iteration === null) outputs[row.node_id] = row.output;
   if (at) {
-    for (const row of nodeRuns) if (row.iteration === at.iteration && ended(row)) outputs[row.node_id] = row.output;
-    if (!(at.loopId in outputs)) outputs[at.loopId] = { item: itemsOf(nodeRuns, at.loopId)[at.iteration] ?? null, index: at.iteration };
+    for (const row of reached) if (row.loaded && row.iteration !== null) outputs[row.node_id] = row.output;
+    const own = nodeRuns.find((row) => row.node_id === at.loopId && row.iteration === null);
+    if (!(at.loopId in outputs) && own?.loaded) outputs[at.loopId] = { item: own.item ?? null, index: at.iteration };
   }
   Object.assign(outputs, run.test?.outputs ?? {}, extra);
+  const nodes: Scope["nodes"] = Object.fromEntries(Object.entries(outputs).map(([id, output]) => [id, { output }]));
+  const missed = new Set<string>();
+  for (const { node_id: id } of reached) if (!(id in nodes)) guardOutput(nodes, id, missed);
+  if (at && !(at.loopId in nodes)) guardOutput(nodes, at.loopId, missed);
   return {
     outputs,
+    missed,
     scope: {
       input: run.input,
       // The raw call that started the run (`trigger.body`, `trigger.headers`, …). Runs started before it was kept, and runs started from the app, have none.
       trigger: run.trigger_data ?? {},
       run: { id: runId, no: run.no, env: run.env },
-      nodes: Object.fromEntries(Object.entries(outputs).map(([id, output]) => [id, { output }])),
+      nodes,
       vars: run.vars,
     },
   };
@@ -588,15 +642,16 @@ export async function decideBuiltIns(
  * and the skipped nodes.
  */
 export async function runBuiltIns(sql: Sql, runId: string, wire: WireState, pendingSkips: string[], at: At = null): Promise<StepResult> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, at?.iteration ?? null, (graph) => builtInNeeds(graph, scheduleGraph(graph, at), fromWire(wire)));
   if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
-  const { graph } = graphOfRun(read.run.definition, read.run.test);
+  const { graph } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
 
   const state = fromWire(wire);
   const iteration = at?.iteration ?? null;
-  const { scope, outputs } = buildScope(read.run, runId, read.nodeRuns, {}, at);
+  const { scope, outputs, missed } = buildScope(read.run, runId, read.nodeRuns, {}, at);
   const decided = await decideBuiltIns(scheduleGraph(graph, at), state, scope, outputs, (id) => gatherFrom(graph, read.nodeRuns, id), iteration, (id) => historyOf(read.nodeRuns, id));
+  assertLoaded(missed);
   const rows = [...rowsForSkipped(graph, [...pendingSkips, ...decided.skipped], iteration), ...decided.writes];
   const queries = writeNodeRuns(sql, runId, rows);
   if (queries.length) await sql.transaction(queries);
@@ -622,10 +677,9 @@ function loopParts(graph: Graph, nodeId: string): { loop: LoopNode; until: Until
  * history: [] }`, what the nodes of the round read as `nodes.<loop>.output`).
  */
 export async function startLoop(sql: Sql, runId: string, nodeId: string, skips: string[]): Promise<LoopStart> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, 0, () => needs());
   if (!read) return { kind: "ended", result: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
-  const { run, nodeRuns } = read;
-  const { graph } = graphOfRun(run.definition, run.test);
+  const { run, graph, nodeRuns } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const { loop } = loopParts(graph, nodeId);
   const label = loop.data.label ?? null;
@@ -655,10 +709,12 @@ export async function startLoop(sql: Sql, runId: string, nodeId: string, skips: 
  * the Loop's node run of that round. A record too large to keep fails the run, whatever `onRoundError` says.
  */
 export async function checkRound(sql: Sql, runId: string, loopId: string, iteration: number): Promise<RoundCheck> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, iteration, (graph) => {
+    const { until } = loopParts(graph, loopId);
+    return needs({ outputs: outputIdsOf(until), every: new Set([until.id]), allRows: true });
+  });
   if (!read) return { met: false, next: false };
-  const { run, nodeRuns } = read;
-  const { graph } = graphOfRun(run.definition, run.test);
+  const { run, graph, nodeRuns } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const { loop, until } = loopParts(graph, loopId);
   const label = loop.data.label ?? loopId;
@@ -674,9 +730,11 @@ export async function checkRound(sql: Sql, runId: string, loopId: string, iterat
 
   const round = roundOf(graph);
   const failed = nodeRuns.find((row) => row.iteration === iteration && row.status === "failed" && round.get(row.node_id) === loopId);
+  const { scope, missed } = buildScope(run, runId, nodeRuns, {}, { loopId, iteration });
   const record: RoundRecord = failed
     ? { round: iteration + 1, met: false, result: null, reason: `"${failed.node_id}" failed: ${failed.error?.message ?? "the node failed."}` }
-    : await evaluateUntil(until, iteration + 1, buildScope(run, runId, nodeRuns, {}, { loopId, iteration }).scope);
+    : await evaluateUntil(until, iteration + 1, scope);
+  assertLoaded(missed);
   const tooLarge = roundTooLarge(until.id, record);
   if (tooLarge) {
     const output: RoundRecord = { round: record.round, met: false, result: null, reason: tooLarge.message };
@@ -704,9 +762,9 @@ export async function checkRound(sql: Sql, runId: string, loopId: string, iterat
  * in the outer walk reads the records. Also tells how each node of the round did over all rounds (for realtime updates).
  */
 export async function endLoop(sql: Sql, runId: string, nodeId: string): Promise<StepResult> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, null, (graph) => needs({ every: new Set([loopParts(graph, nodeId).until.id]), allRows: true }));
   if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
-  const { graph } = graphOfRun(read.run.definition, read.run.test);
+  const { graph } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const { until } = loopParts(graph, nodeId);
   const history = historyOf(read.nodeRuns, until.id);
@@ -731,10 +789,12 @@ export async function endLoop(sql: Sql, runId: string, nodeId: string): Promise<
  * not an array, or more than `maxItems`, fail the run here.
  */
 export async function startForEach(sql: Sql, runId: string, nodeId: string, skips: string[]): Promise<ForEachStart> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, null, (graph) => {
+    const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+    return needs({ outputs: node ? outputIdsOf(node) : new Set(), items: new Set([nodeId]) });
+  });
   if (!read) return { kind: "ended", result: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
-  const { run, nodeRuns } = read;
-  const { graph } = graphOfRun(run.definition, run.test);
+  const { run, graph, nodeRuns } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const node = graph.nodes.find((candidate): candidate is ForEachNode => candidate.id === nodeId && candidate.type === "for_each");
   if (!node) throw new Error(`Node "${nodeId}" is not a For each of the workflow.`);
@@ -779,9 +839,9 @@ export async function startForEach(sql: Sql, runId: string, nodeId: string, skip
  * went on), else `succeeded`. Also tells how each node of the loop did over all items (for realtime updates).
  */
 export async function endForEach(sql: Sql, runId: string, nodeId: string): Promise<StepResult> {
-  const read = await readRun(sql, runId);
+  const read = await readRun(sql, runId, null, () => needs({ allRows: true }));
   if (!read) return { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } };
-  const { graph } = graphOfRun(read.run.definition, read.run.test);
+  const { graph } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const loop = loopOf(graph);
   const members = [...loop].filter(([, forEach]) => forEach === nodeId).map(([member]) => member);
@@ -847,13 +907,26 @@ type ActionScope = {
   iteration: number | null;
 };
 
-/** Reads the run and the node; ends the step when there is nothing to do (run gone, node gone, run over). */
-async function beginAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, skips: string[], at: At = null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
+/** Its inputs, its own output (the step ran again after its work was done) and, with `wire`, the built-ins `afterNodeEnd` decides. */
+function actionNeeds(graph: Graph, nodeId: string, at: At, wire: WireState | null): Needs {
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (!node) return needs();
+  const own = joinNeeds(needs({ outputs: outputIdsOf(node) }), needs({ outputs: new Set([nodeId]) }));
+  if (at || !wire) return own;
+  const state = fromWire(wire);
+  state.status.set(nodeId, "succeeded");
+  return joinNeeds(own, builtInNeeds(graph, outerGraph(graph), state));
+}
+
+/**
+ * Reads the run and the node; ends the step when there is nothing to do (run gone, node gone, run over). `wire`: the state
+ * before the wave, when this step may decide the built-ins after the node.
+ */
+async function beginAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, skips: string[], at: At, wire: WireState | null): Promise<{ ended: StepResult } | { scope: ActionScope }> {
   const iteration = at?.iteration ?? null;
-  const read = await readRun(sql, runId, iteration);
+  const read = await readRun(sql, runId, iteration, (graph) => actionNeeds(graph, nodeId, at, wire));
   if (!read) return { ended: { ends: [], finished: true, failed: { code: "RUN_NOT_FOUND", message: `Run ${runId} does not exist.` } } };
-  const { run, nodeRuns } = read;
-  const { graph } = graphOfRun(run.definition, run.test);
+  const { run, graph, nodeRuns } = read;
   if (!graph) throw new Error("The definition was valid at load time.");
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   if (!node || node.type !== "action") {
@@ -1201,8 +1274,9 @@ async function afterNodeEnd(sql: Sql, scope: ActionScope, end: NodeEnd, nodeOutp
 
   const state = fromWire(options.wire);
   state.status.set(scope.node.id, end.status);
-  const { scope: exprScope, outputs } = buildScope(scope.run, scope.runId, scope.nodeRuns, { [scope.node.id]: nodeOutput });
+  const { scope: exprScope, outputs, missed } = buildScope(scope.run, scope.runId, scope.nodeRuns, { [scope.node.id]: nodeOutput });
   const decided = await decideBuiltIns(outerGraph(scope.graph), state, exprScope, outputs, (id) => gatherFrom(scope.graph, scope.nodeRuns, id), null, (id) => historyOf(scope.nodeRuns, id));
+  assertLoaded(missed);
   ends.push(...decided.ends);
   const rows = [...rowsForSkipped(scope.graph, decided.skipped), ...decided.writes];
   const queries = writeNodeRuns(sql, scope.runId, rows);
@@ -1313,7 +1387,7 @@ function envelopeFor(scope: ActionScope, version: VersionRow, input: Record<stri
  * body runs this again (`cache:<id>:<k>`) after a wait. That call goes on with the same attempt 1: no new attempt.
  */
 export async function executeAction(sql: Sql, env: ActionEnv, runId: string, nodeId: string, callNode: CallNode, options: ActionOptions): Promise<ActionStep> {
-  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return begun.ended;
   const { scope } = begun;
   const { node, label, iteration } = scope;
@@ -1475,7 +1549,7 @@ async function callAgain(callNode: CallNode, scope: ActionScope, version: Versio
  * (`cache:<id>:1:<k>`) after a wait, with the same attempt.
  */
 export async function startAsyncAttempt(sql: Sql, env: AsyncEnv, runId: string, nodeId: string, attempt: number, plan: AsyncPlan, callNode: CallNode, options: ActionOptions): Promise<AsyncStep> {
-  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, options.skips, options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const prepared = await prepareCall(sql, scope);
@@ -1588,7 +1662,7 @@ export async function completeAsyncAttempt(
   timedOut: boolean,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
@@ -1636,7 +1710,7 @@ export async function pollAsyncAttempt(
   callNode: CallNode,
   options: ActionOptions,
 ): Promise<AsyncStep> {
-  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null);
+  const begun = await beginAction(sql, env, runId, nodeId, [], options.at ?? null, options.solo ? options.wire : null);
   if ("ended" in begun) return { kind: "ended", result: begun.ended };
   const { scope } = begun;
   const row = await readAttempt(sql, runId, nodeId, scope.iteration, attempt);
@@ -1732,9 +1806,9 @@ export async function finishRun(sql: Sql, runId: string, status: "succeeded" | "
 /** Last step when no node step ended the run: records leftover skipped nodes, then finishes. */
 export async function finishWithSkips(sql: Sql, runId: string, status: "succeeded" | "failed", pendingSkips: string[], error?: StoredError): Promise<void> {
   if (pendingSkips.length) {
-    const read = await readRun(sql, runId);
+    const read = await readRun(sql, runId, null, () => needs());
     if (read) {
-      const { graph } = graphOfRun(read.run.definition, read.run.test);
+      const { graph } = read;
       if (graph) {
         const queries = writeNodeRuns(sql, runId, rowsForSkipped(graph, pendingSkips));
         if (queries.length) await sql.transaction(queries);
