@@ -1,7 +1,6 @@
 // What a run does in its steps, whatever runs them: how a node is called, what each step does with the database and the
-// realtime updates. Used by the Workflow (`cf-engine.ts`), by `/run/v4` (Upstash) and by `/run/call` (index.ts).
+// realtime updates. Used by the Workflow (`cf-engine.ts`) and by `/run/call` (index.ts).
 
-import type { WorkflowBindings } from "@upstash/workflow/hono";
 import { Redis } from "@upstash/redis/cloudflare";
 import type { Sql } from "./db";
 import {
@@ -31,7 +30,10 @@ import { RUN_WORKFLOW_KEY, RUN_WORKFLOW_SCRIPT, runWorkflowNode } from "./run-wo
 import { runEvents, type Realtime, type RtdbEnv } from "./rtdb";
 
 /** Secrets and vars. The service bindings to node Workers are read by name in `createCallNode`. */
-export type Bindings = WorkflowBindings & RtdbEnv & {
+export type Bindings = RtdbEnv & {
+  /** QStash carries what the runner tells the ingress (notify.ts); the URL only when it is not the default endpoint. */
+  QSTASH_TOKEN?: string;
+  QSTASH_URL?: string;
   /** Public URL of the ingress Worker; the runner tells it when a run ends. Optional. */
   INGRESS_URL?: string;
   /** Direct database URL; not needed when the HYPERDRIVE binding is set. */

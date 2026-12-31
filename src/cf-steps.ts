@@ -8,7 +8,7 @@ import type { Deps } from "./orchestrate";
 
 /** Longest one try of a step: a node call takes 30 s at most, the rest is the database. */
 const STEP_TIMEOUT = "10 minutes";
-/** Used for a step without settings of its own (`load`, `finish`, `flow:<n>`, …): what Upstash did by default. */
+/** Used for a step without settings of its own (`load`, `finish`, `flow:<n>`, …). */
 const DEFAULT_RETRY: Pick<PlanNode, "retries" | "backoff" | "baseDelayMs"> = { retries: 3, backoff: "linear", baseDelayMs: 1_000 };
 
 type StepConfig = { retries: { limit: number; delay: (input: { ctx: { attempt: number } }) => number }; timeout: string };
@@ -21,7 +21,7 @@ export type EngineStep = {
 
 export type EngineSteps = Pick<Deps, "step" | "sleep" | "waitForEvent">;
 
-/** Workflows throws when no event came in time; Upstash answered `timeout: true`. */
+/** Workflows throws when no event came in time; a run wants `timeout: true`. */
 const isWaitTimeout = (error: unknown) => /time(d)?[\s-]*out/i.test(error instanceof Error ? `${error.name} ${error.message}` : String(error));
 
 export function engineSteps(step: EngineStep): EngineSteps {

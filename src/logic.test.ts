@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bindingName, cacheWindow, hashCacheKey, judgeNodeOutcome, readCacheKey, retryDelay } from "./logic";
+import { bindingName, cacheWindow, hashCacheKey, judgeNodeOutcome, readCacheKey } from "./logic";
 
 test("cache window: 0 is off, seconds are cut to the maximum, -1 is forever", () => {
   assert.deepEqual(cacheWindow(0, 100), { on: false });
@@ -59,11 +59,8 @@ test("node outcome: an error body can ask for a retry and names the error", () =
   });
 });
 
-test("binding name and retry delay", () => {
+test("binding name", () => {
   assert.equal(bindingName("node-core-echo-v1-0-0"), "NODE_CORE_ECHO_V1_0_0");
-  assert.equal(retryDelay("none", 1000), "1000");
-  assert.equal(retryDelay("linear", 500), "500 * (1 + retried)");
-  assert.equal(retryDelay("exponential", 2000), "2000 * pow(2, retried)");
 });
 
 import { judgeCallbackBody, judgePollOutcome, retryDelayMs } from "./logic";
@@ -93,7 +90,7 @@ test("judgePollOutcome: running (with retry_after_ms), succeeded, failed, unreac
   assert.ok(invalid.kind === "ended" && !invalid.verdict.ok && invalid.verdict.error.code === "INVALID_STATUS");
 });
 
-test("retryDelayMs matches the Upstash retryDelay of sync nodes", () => {
+test("retryDelayMs follows the backoff", () => {
   assert.equal(retryDelayMs("none", 2000, 3), 2000);
   assert.equal(retryDelayMs("linear", 2000, 3), 6000);
   assert.equal(retryDelayMs("exponential", 2000, 3), 8000);

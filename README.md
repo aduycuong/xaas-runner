@@ -5,7 +5,6 @@ Worker chạy các run của XaaS Workflows. Mỗi run là một instance của 
 | Route | Ai gọi | Xác thực |
 | --- | --- | --- |
 | `POST /engine/start`, `event`, `stop`, `sweep` | Ingress: bắt đầu, đánh thức, dừng run; kết thúc run mà engine đã dừng | Chữ ký `CALLBACK_SIGNING_KEY` |
-| `POST /run/v4` | Upstash Workflow; chỉ giữ để quay lại engine cũ, sẽ gỡ | Chữ ký Upstash (signing keys) |
 | `POST /run/call` | Ingress, qua service binding: chạy cả run trong một request, tối đa 25 giây (`src/call.ts`) | HMAC bằng `CALLBACK_SIGNING_KEY` |
 | `GET /nodes/<tên Worker>/health` | Script deploy node | Bearer `RUNNER_ADMIN_TOKEN` |
 | `GET /health` | Uptime monitor | Không |
@@ -63,14 +62,12 @@ npx wrangler secret put RUNNER_ADMIN_TOKEN
 | Secret | Lấy ở đâu |
 | --- | --- |
 | `DATABASE_URL` | Connection string của PlanetScale Postgres, cùng database với app; giữ `?sslmode=verify-full`, bỏ `sslrootcert` |
-| `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` | Upstash console, mục QStash |
+| `QSTASH_TOKEN` | Upstash console, mục QStash; runner dùng để báo ingress khi run hoặc node kết thúc |
 | `RUNNER_ADMIN_TOKEN` | Tự sinh một chuỗi ngẫu nhiên dài; đặt cùng giá trị vào `.env` của app |
 | `CALLBACK_SIGNING_KEY` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với ingress (runner ký `callback_url` của node Async, ingress kiểm) |
 | `RESOURCE_TOKEN_SECRET` | Tự sinh một chuỗi ngẫu nhiên dài; **cùng giá trị** với `xaas-resource-broker`: runner ký token run cho mỗi lần gọi node, broker kiểm. Thiếu thì mọi action node fail |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Redis của số dư credit (cột mốc 32), cùng giá trị với app. Runner trừ credit của `usage` node báo (built-in key). Thiếu thì usage vẫn ghi vào `usage_events`, số dư Redis do sweep đối soát chỉnh |
 | `QSTASH_URL` (tùy chọn) | Chỉ khi QStash của bạn không ở endpoint mặc định (theo vùng); đặt bằng `wrangler secret put` như trên |
-
-Không đặt `UPSTASH_WORKFLOW_URL` trên Cloudflare: biến đó chỉ dùng ở local khi chạy qua tunnel.
 
 4. Deploy:
 
@@ -114,7 +111,7 @@ npm run typecheck
 npm run deploy
 ```
 
-- Deploy không gây gián đoạn: run đang chạy giữ code lúc nó bắt đầu, có thể nhiều ngày khi node chờ lâu. Đổi bảng hoặc API nội bộ phải tương thích với bản cũ cho tới khi các run đó xong.
+- Deploy không gây gián đoạn: run đang hoạt động giữ code lúc nó bắt đầu; run chờ lâu thức dậy bằng code mới nhất (đo được sau 25 giờ). Đổi bảng hoặc API nội bộ phải tương thích với bản cũ cho tới khi các run đó xong.
 - Secret giữ nguyên qua các lần deploy; chỉ đặt lại khi đổi giá trị.
 - Thêm node hoặc version mới thì dùng script `nodes:deploy` ở repo app thay vì sửa `services` bằng tay. Script cũng ghi `../nodes.json`, là danh sách binding mà runner trên Cloudflare đang có.
 
@@ -123,9 +120,9 @@ npm run deploy
 Tên và thứ tự các step (`load`, `node:<id>`, `finish`) là giao kèo với những run đang chạy dở: một run đang chờ retry sẽ chạy tiếp bằng code mới nhưng dùng kết quả step cũ.
 
 - Được phép deploy thẳng: sửa logic bên trong một step, thêm route, thêm binding.
-- Đổi tên, bỏ hoặc đổi thứ tự step: run đang chạy không bị ảnh hưởng vì nó giữ code cũ. Trong một bản, tên step phải cố định: instance thức dậy sẽ tìm lại kết quả theo tên.
-- For each (cột mốc 23) thêm step mới mà không đổi step cũ: `each:<id>`, các step của item có hậu tố `#<i>` (`node:<id>#<i>`, `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) và `each-end:<id>`. Đồ thị không có For each chạy đúng các step như trước, nên vẫn là `/run/v4`. Runner này cần cột `node_runs.iteration` và unique `(run_id, node_id, iteration)`: migrate trước khi deploy.
-- Loop until (cột mốc 33) cũng chỉ thêm step: `loop:<id>`, các step của vòng có hậu tố `#<vòng − 1>` như item của For each (`node:<id>#<i>`, `flow:<loop>#<i>:<n>`, …), `until:<until>#<i>` sau mỗi vòng (tính điều kiện, ghi bản ghi của vòng và output của Loop cho vòng sau; bản ghi quá 64 KB làm run fail với `ROUND_TOO_LARGE`) và `loop-end:<id>`. Các vòng chạy lần lượt; Until rẽ `done` / `exhausted` trong step flow của đồ thị ngoài. Vẫn là `/run/v4`, không cần migrate.
+- Đổi tên, bỏ hoặc đổi thứ tự step: phải giữ tương thích cho run đang chờ lâu. Run đó thức dậy bằng code mới và tìm lại kết quả step theo tên.
+- For each (cột mốc 23) thêm step mới mà không đổi step cũ: `each:<id>`, các step của item có hậu tố `#<i>` (`node:<id>#<i>`, `node:<id>#<i>:<n>`, `wait:<id>#<i>:<n>`, `flow:<forEach>#<i>:<n>`, …) và `each-end:<id>`. Đồ thị không có For each chạy đúng các step như trước. Runner này cần cột `node_runs.iteration` và unique `(run_id, node_id, iteration)`: migrate trước khi deploy.
+- Loop until (cột mốc 33) cũng chỉ thêm step: `loop:<id>`, các step của vòng có hậu tố `#<vòng − 1>` như item của For each (`node:<id>#<i>`, `flow:<loop>#<i>:<n>`, …), `until:<until>#<i>` sau mỗi vòng (tính điều kiện, ghi bản ghi của vòng và output của Loop cho vòng sau; bản ghi quá 64 KB làm run fail với `ROUND_TOO_LARGE`) và `loop-end:<id>`. Các vòng chạy lần lượt; Until rẽ `done` / `exhausted` trong step flow của đồ thị ngoài. Không cần migrate.
 
 ### Quay lại bản trước và xem log
 
@@ -149,7 +146,7 @@ Muốn dùng tên miền riêng thay cho `workers.dev`, thêm vào `wrangler.jso
 
 ## Chạy ở local
 
-Xem `../README.md`. Tóm tắt: chép `.dev.vars.example` thành `.dev.vars`, điền giá trị, đặt `UPSTASH_WORKFLOW_URL` bằng URL của tunnel trỏ về cổng 3000, rồi:
+Xem `../README.md`. Tóm tắt: chép `.dev.vars.example` thành `.dev.vars`, điền giá trị, rồi:
 
 ```bash
 npm run dev

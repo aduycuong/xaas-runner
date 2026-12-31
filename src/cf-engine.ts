@@ -3,7 +3,8 @@
 //   - `startRun`, `sendRunEvent`, `stopRun`, `sweepRuns`: what the ingress asks for (`POST /engine/*`, index.ts).
 //
 // Step names and their order are a contract with runs in flight: an instance that waited goes through the function again
-// from the top, and finds the results of its steps by name. An instance keeps the code it started with.
+// from the top, and finds the results of its steps by name. After a long wait it does so with the newest
+// code (seen after 25 hours), so a change to a name or the order must keep working for runs that wait.
 
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { engineFailure, engineSteps, isAlreadyStarted, isEngineAbort, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";

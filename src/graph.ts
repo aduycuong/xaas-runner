@@ -14,7 +14,7 @@ export type StoredError = { code: string; message: string };
 // Format
 // ---------------------------------------------------------------------------
 
-/** Node ids end up in Upstash step names and in `{{ nodes.<id>.output }}` paths. */
+/** Node ids end up in step names and in `{{ nodes.<id>.output }}` paths. */
 export const nodeIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, { error: "Node id must be 1-64 letters, digits, _ or -." });
 
 export const operators = [

@@ -1,4 +1,4 @@
-// A run inside one request (`POST /run/call`, milestone 29 of the app): the same orchestration as a run on Upstash, with
+// A run inside one request (`POST /run/call`, milestone 29 of the app): the same orchestration as a run on the engine, with
 // steps that run here and now. Nothing is kept between steps but the database, so a run that stops halfway is not resumed.
 
 import { NodeAttemptError } from "./engine";
