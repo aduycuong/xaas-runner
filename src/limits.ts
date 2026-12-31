@@ -3,7 +3,10 @@
 
 export type Range = { min: number; max: number };
 
-export const TIMEOUT_MS: Range = { min: 1_500, max: 30_000 };
+/** One call to a sync node, which answers with its output. */
+export const TIMEOUT_MS: Range = { min: 1_500, max: 300_000 };
+/** One HTTP call to an async node (the 202, `/callback`, the status route): its job runs on after the answer. */
+export const ASYNC_CALL_TIMEOUT_MS: Range = { min: 1_500, max: 30_000 };
 export const MAX_ATTEMPTS: Range = { min: 1, max: 10 };
 export const MAX_WAIT_MS: Range = { min: 10_000, max: 7 * 24 * 60 * 60 * 1000 };
 export const POLL_INTERVAL_MS: Range = { min: 1_000, max: 10 * 60 * 1000 };

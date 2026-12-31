@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { engineFailure, engineSteps, isAlreadyStarted, isEngineAbort, isOver, isUnknownInstance, type EngineStep } from "./cf-steps";
+import { engineFailure, engineSteps, isAlreadyStarted, isEngineAbort, isOver, isUnknownInstance, STEP_TIMEOUT, type EngineStep } from "./cf-steps";
+import { ASYNC_CALL_TIMEOUT_MS, CACHE_KEY_TIMEOUT_MS, TIMEOUT_MS } from "./limits";
 
 /** An engine that keeps what it was asked. `event`: what waiting for one does. */
 function fakeStep(event: () => Promise<unknown> = async () => ({})) {
@@ -68,4 +69,10 @@ test("a run that was stopped is not taken for a failed one", () => {
   assert.ok(isEngineAbort(new Error("Aborting engine: User called terminate")));
   assert.ok(!isEngineAbort(new Error("Worker exceeded memory limit.")));
   assert.ok(!isEngineAbort(new Error("The limit of 25000 steps was reached")));
+});
+
+test("the longest node call leaves a step time for the rest", () => {
+  const [, minutes] = /^(\d+) minutes$/.exec(STEP_TIMEOUT)!;
+  assert.ok(TIMEOUT_MS.max + CACHE_KEY_TIMEOUT_MS + 60_000 < Number(minutes) * 60_000);
+  assert.ok(ASYNC_CALL_TIMEOUT_MS.max <= TIMEOUT_MS.max);
 });

@@ -6,8 +6,8 @@ import type { StoredError } from "./graph";
 import { retryDelayMs } from "./logic";
 import type { Deps } from "./orchestrate";
 
-/** Longest one try of a step: a node call takes 30 s at most, the rest is the database. */
-const STEP_TIMEOUT = "10 minutes";
+/** Longest one try of a step: a node call takes 5 min at most (`TIMEOUT_MS`), the rest is the cache key and the database. */
+export const STEP_TIMEOUT = "10 minutes";
 /** Used for a step without settings of its own (`load`, `finish`, `flow:<n>`, …). */
 const DEFAULT_RETRY: Pick<PlanNode, "retries" | "backoff" | "baseDelayMs"> = { retries: 3, backoff: "linear", baseDelayMs: 1_000 };
 
