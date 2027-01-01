@@ -94,7 +94,11 @@
     { "binding": "NODE_VIDEO_FAL_V1_0_0", "service": "node-video-fal-v1-0-0" },
     { "binding": "NODE_VIDEO_RENDER_V1_0_0", "service": "node-video-render-v1-0-0" },
     { "binding": "NODE_AUDIO_FAL_V1_0_0", "service": "node-audio-fal-v1-0-0" },
-    { "binding": "NODE_VIDEO_FAL_V1_1_0", "service": "node-video-fal-v1-1-0" }
+    { "binding": "NODE_VIDEO_FAL_V1_1_0", "service": "node-video-fal-v1-1-0" },
+    { "binding": "NODE_TIKTOK_POST_V1_0_0", "service": "node-tiktok-post-v1-0-0" },
+    { "binding": "NODE_INSTAGRAM_POST_V1_0_0", "service": "node-instagram-post-v1-0-0" },
+    { "binding": "NODE_THREADS_POST_V1_0_0", "service": "node-threads-post-v1-0-0" },
+    { "binding": "NODE_X_POST_V1_0_0", "service": "node-x-post-v1-0-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
