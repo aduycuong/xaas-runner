@@ -100,7 +100,8 @@
     { "binding": "NODE_THREADS_POST_V1_0_0", "service": "node-threads-post-v1-0-0" },
     { "binding": "NODE_X_POST_V1_0_0", "service": "node-x-post-v1-0-0" },
     { "binding": "NODE_YOUTUBE_POST_V1_0_0", "service": "node-youtube-post-v1-0-0" },
-    { "binding": "NODE_SOCIAL_METRICS_V1_0_0", "service": "node-social-metrics-v1-0-0" }
+    { "binding": "NODE_SOCIAL_METRICS_V1_0_0", "service": "node-social-metrics-v1-0-0" },
+    { "binding": "NODE_SOCIAL_METRICS_V1_1_0", "service": "node-social-metrics-v1-1-0" }
   ],
   "vars": {
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io",
